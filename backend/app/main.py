@@ -4,8 +4,11 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
+from app import voice_pipeline
 from app.database import initialize_db
-from app.routers import analytics, auth, ledger, voice
+from app.routers import analytics, customers, ledger, settings, voice
+
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"  # backend/static (Vite build output)
 
 
 @asynccontextmanager
@@ -15,17 +18,17 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="BolPe API", version="1.0.0", lifespan=lifespan)
-app.include_router(auth.router)
-app.include_router(ledger.router)
-app.include_router(analytics.router)
 app.include_router(voice.router)
+app.include_router(ledger.router)
+app.include_router(customers.router)
+app.include_router(analytics.router)
+app.include_router(settings.router)
 
 
 @app.get("/api/health")
 def health() -> dict[str, str]:
-    return {"status": "ok"}
+    return {"status": "ok", "voice_mode": "live" if voice_pipeline.live_voice_enabled() else "demo"}
 
 
-static_dir = Path(__file__).parent / "static"
-if static_dir.is_dir():
-    app.mount("/", StaticFiles(directory=static_dir, html=True), name="frontend")
+if STATIC_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="frontend")

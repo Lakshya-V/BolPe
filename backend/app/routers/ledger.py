@@ -1,98 +1,47 @@
-import sqlite3
-import uuid
-from datetime import datetime, timezone
+from fastapi import APIRouter, Depends, Query
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-
-from app import database
-from app.auth import require_account
-from app.schemas import LedgerCreate
+from app import database, ledger_service
+from app.auth import current_shop_id
+from app.schemas import CancelRequest, CommitRequest
 
 router = APIRouter(prefix="/api/ledger", tags=["ledger"])
 
 
-def _entry(row: sqlite3.Row) -> dict[str, object]:
-    return {
-        "id": row["id"],
-        "direction": row["direction"],
-        "amount_paise": row["amount_paise"],
-        "description": row["description"],
-        "created_at": row["created_at"],
-        "reverses_id": row["reverses_id"],
-    }
-
-
 @router.get("")
 def list_entries(
+    customer_id: int | None = Query(default=None, gt=0),
     limit: int = Query(default=50, ge=1, le=200),
-    account: sqlite3.Row = Depends(require_account),
-) -> list[dict[str, object]]:
-    with database.connect() as connection:
-        rows = connection.execute(
-            """SELECT id, direction, amount_paise, description, created_at, reverses_id
-               FROM ledger_entries WHERE account_id = ?
-               ORDER BY created_at DESC, rowid DESC LIMIT ?""",
-            (account["id"], limit),
-        ).fetchall()
-    return [_entry(row) for row in rows]
+    shop_id: int = Depends(current_shop_id),
+) -> list[dict]:
+    sql = """SELECT le.id, le.group_id, le.customer_id, c.name AS customer_name, le.entry_type, le.amount_paise,
+                    le.item_id, i.name AS item_name, le.quantity_milli, le.description, le.reversal_of_id, le.created_at
+             FROM ledger_entries le
+             JOIN customers c ON c.id = le.customer_id AND c.shop_id = le.shop_id
+             LEFT JOIN items i ON i.id = le.item_id AND i.shop_id = le.shop_id
+             WHERE le.shop_id = ?"""
+    params: list = [shop_id]
+    if customer_id is not None:
+        sql += " AND le.customer_id = ?"
+        params.append(customer_id)
+    sql += " ORDER BY le.created_at DESC, le.id DESC LIMIT ?"
+    params.append(limit)
+    with database.connect() as conn:
+        return [dict(r) for r in conn.execute(sql, params)]
 
 
-@router.post("")
-def create_entry(body: LedgerCreate, account: sqlite3.Row = Depends(require_account)) -> dict[str, object]:
-    entry_id = str(uuid.uuid4())
-    created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    with database.connect() as connection:
-        connection.execute(
-            """INSERT INTO ledger_entries
-               (id, account_id, direction, amount_paise, description, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (entry_id, account["id"], body.direction, body.amount_paise, body.description.strip(), created_at),
-        )
-        row = connection.execute(
-            "SELECT id, direction, amount_paise, description, created_at, reverses_id FROM ledger_entries WHERE id = ?",
-            (entry_id,),
-        ).fetchone()
-    return _entry(row)
+@router.post("/commit")
+def commit(body: CommitRequest, shop_id: int = Depends(current_shop_id)) -> dict:
+    with database.connect() as conn:
+        return ledger_service.commit(conn, shop_id, body.idempotency_key, body.acknowledge_advance)
 
 
-@router.post("/{entry_id}/undo")
-def undo_entry(entry_id: str, account: sqlite3.Row = Depends(require_account)) -> dict[str, object]:
-    reversal_id = str(uuid.uuid4())
-    created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    try:
-        with database.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            original = connection.execute(
-                """SELECT id, direction, amount_paise, description FROM ledger_entries
-                   WHERE id = ? AND account_id = ? AND reverses_id IS NULL""",
-                (entry_id, account["id"]),
-            ).fetchone()
-            if original is None:
-                raise HTTPException(status_code=404, detail="Entry not found or cannot be undone")
-            existing = connection.execute(
-                "SELECT 1 FROM ledger_entries WHERE reverses_id = ?", (entry_id,)
-            ).fetchone()
-            if existing:
-                raise HTTPException(status_code=409, detail="Entry has already been undone")
-            reverse_direction = "out" if original["direction"] == "in" else "in"
-            connection.execute(
-                """INSERT INTO ledger_entries
-                   (id, account_id, direction, amount_paise, description, created_at, reverses_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    reversal_id,
-                    account["id"],
-                    reverse_direction,
-                    original["amount_paise"],
-                    f"Undo: {original['description']}"[:240],
-                    created_at,
-                    entry_id,
-                ),
-            )
-            row = connection.execute(
-                "SELECT id, direction, amount_paise, description, created_at, reverses_id FROM ledger_entries WHERE id = ?",
-                (reversal_id,),
-            ).fetchone()
-    except sqlite3.IntegrityError as error:
-        raise HTTPException(status_code=409, detail="Entry has already been undone") from error
-    return _entry(row)
+@router.post("/cancel")
+def cancel(body: CancelRequest, shop_id: int = Depends(current_shop_id)) -> dict:
+    with database.connect() as conn:
+        return ledger_service.cancel(conn, shop_id, body.idempotency_key)
+
+
+@router.post("/undo/{group_id}")
+def undo(group_id: str, shop_id: int = Depends(current_shop_id)) -> dict:
+    with database.connect() as conn:
+        return ledger_service.undo(conn, shop_id, group_id)

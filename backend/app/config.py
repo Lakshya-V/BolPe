@@ -1,5 +1,8 @@
 import os
-import secrets
+
+from dotenv import load_dotenv
+
+load_dotenv()
 
 
 def _as_bool(value: str | None, default: bool) -> bool:
@@ -10,7 +13,9 @@ def _as_bool(value: str | None, default: bool) -> bool:
 
 MOCK_MODE = _as_bool(os.getenv("MOCK_MODE"), True)
 SARVAM_API_KEY = os.getenv("SARVAM_API_KEY", "").strip()
-DB_PATH = os.getenv("DB_PATH", "./data/bolpe.db")
-_configured_secret = os.getenv("APP_SECRET", "").strip()
-TOKEN_SECRET = _configured_secret.encode("utf-8") if _configured_secret else secrets.token_bytes(32)
-TOKEN_TTL_SECONDS = 12 * 60 * 60
+SARVAM_STT_MODEL = os.getenv("SARVAM_STT_MODEL", "saarika:v2.5").strip()
+SARVAM_TTS_MODEL = os.getenv("SARVAM_TTS_MODEL", "bulbul:v3").strip()
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "sarvam").strip()
+LLM_MODEL = os.getenv("LLM_MODEL", "sarvam-105b").strip()
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+DATABASE_PATH = os.getenv("DATABASE_PATH", "").strip() or "./data/bolpe.db"

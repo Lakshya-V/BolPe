@@ -21,7 +21,7 @@ venv/
 node_modules/
 frontend/dist/
 backend/static/
-# Current Vite outDir; remove once the build targets backend/static/
+# Legacy Vite output location (no longer served)
 backend/app/static/
 
 # OS / Editor

@@ -12,6 +12,7 @@ Every rule here is mandatory.
 
 - Never commit `.env`, keys, or credentials.
 - Keep `README.md` clean and public-ready.
+- Never log PINs, tokens, API keys, or raw customer audio/transcripts in production logs.
 
 ## 3. Money & group idempotency
 

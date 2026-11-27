@@ -1,98 +1,107 @@
-import base64
+import time
 
-import httpx
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 
-from app import config
-from app.auth import require_account
-from app.schemas import SpeakRequest, TranscriptRequest
-from app.voice_pipeline import parse_transaction
+from app import config, database, ledger_service, limits, metrics, voice_pipeline
+from app.auth import current_shop_id
+from app.money import normalize_phone
+from app.schemas import ProcessRequest, ResolveRequest, SpeakRequest
 
 router = APIRouter(prefix="/api/voice", tags=["voice"])
-_SARVAM_BASE = "https://api.sarvam.ai"
-_MAX_AUDIO_BYTES = 10 * 1024 * 1024
+_LANGUAGES = {"hi-IN", "ta-IN", "en-IN"}
+
+
+def _record(result: dict, started: float) -> dict:
+    metrics.incr("voice_requests")
+    metrics.incr(f"voice_status_{result['status']}")
+    metrics.incr(f"voice_intent_{result['intent']}")
+    metrics.observe_latency((time.perf_counter() - started) * 1000)
+    return result
 
 
 @router.get("/capabilities")
-def capabilities() -> dict[str, bool]:
-    sarvam_enabled = not config.MOCK_MODE and bool(config.SARVAM_API_KEY)
-    return {"browser_voice": True, "sarvam_voice": sarvam_enabled}
+def capabilities() -> dict:
+    live = voice_pipeline.live_voice_enabled()
+    return {
+        "voice_mode": "live" if live else "demo",
+        "demo_badge": None if live else limits.DEMO_BADGE,
+        "max_recording_seconds": limits.MAX_RECORDING_SECONDS,
+        "upstream_timeout_seconds": limits.UPSTREAM_TIMEOUT_SECONDS,
+        "languages": sorted(_LANGUAGES),
+        "stt_model": config.SARVAM_STT_MODEL if live else None,
+        "tts_model": config.SARVAM_TTS_MODEL if live else None,
+    }
 
 
-@router.post("/interpret")
-def interpret(
-    body: TranscriptRequest,
-    _account=Depends(require_account),
-) -> dict[str, object]:
-    return parse_transaction(body.transcript)
+@router.get("/presets")
+def presets() -> list[dict]:
+    return voice_pipeline.DEMO_PRESETS
 
 
-@router.post("/transcribe")
-async def transcribe(
+@router.post("/process")
+def process(body: ProcessRequest, shop_id: int = Depends(current_shop_id)) -> dict:
+    started = time.perf_counter()
+    with database.connect() as conn:
+        result = ledger_service.handle_utterance(conn, shop_id, body.text, body.confidence)
+    return _record(result, started)
+
+
+@router.post("/process-audio")
+def process_audio(
     file: UploadFile = File(...),
-    language: str = "hi-IN",
-    _account=Depends(require_account),
-) -> dict[str, str]:
-    if config.MOCK_MODE or not config.SARVAM_API_KEY:
-        raise HTTPException(
-            status_code=503,
-            detail="Server transcription is disabled; use browser voice input or type the entry.",
-        )
-    if language not in {"hi-IN", "ta-IN", "en-IN"}:
+    duration_ms: int | None = Form(default=None, ge=0),
+    language: str = Form(default="hi-IN"),
+    shop_id: int = Depends(current_shop_id),
+) -> dict:
+    started = time.perf_counter()
+    if language not in _LANGUAGES:
         raise HTTPException(status_code=422, detail="Unsupported language")
-    audio = await file.read(_MAX_AUDIO_BYTES + 1)
-    if len(audio) > _MAX_AUDIO_BYTES:
-        raise HTTPException(status_code=413, detail="Audio file exceeds 10 MB")
-    try:
-        async with httpx.AsyncClient(timeout=45) as client:
-            response = await client.post(
-                f"{_SARVAM_BASE}/speech-to-text",
-                headers={"api-subscription-key": config.SARVAM_API_KEY},
-                data={"model": "saaras:v2", "language_code": language},
-                files={"file": (file.filename or "voice.webm", audio, file.content_type or "audio/webm")},
-            )
-            response.raise_for_status()
-            result = response.json()
-    except httpx.HTTPError as error:
-        raise HTTPException(status_code=502, detail="Sarvam transcription request failed") from error
-    transcript = result.get("transcript")
-    if not isinstance(transcript, str) or not transcript.strip():
-        raise HTTPException(status_code=502, detail="Sarvam returned no transcript")
-    return {"transcript": transcript}
+    audio = file.file.read(limits.MAX_AUDIO_BYTES + 1)
+    if len(audio) > limits.MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="Audio too large")
+    seconds = voice_pipeline.audio_duration_seconds(audio, duration_ms)
+    if seconds is None:
+        raise HTTPException(status_code=422, detail="duration_ms is required for non-WAV audio")
+    if seconds > limits.MAX_RECORDING_SECONDS + 0.5:
+        raise HTTPException(status_code=413, detail=f"Recording {limits.MAX_RECORDING_SECONDS} second se lambi hai")
+
+    stt = voice_pipeline.transcribe(audio, file.filename or "voice.webm", file.content_type or "audio/webm", language)
+    if stt is None:
+        live = voice_pipeline.live_voice_enabled()
+        result = ledger_service._empty_response("unknown", 0.0)
+        result.update(
+            status="retry",
+            fallback="text",
+            prompt=(voice_pipeline.RETRY_PROMPT + " ya text likhiye") if live
+            else "Demo Voice Mode: text ya preset chip use karein",
+        )
+        return _record(result, started)
+
+    transcript, confidence = stt
+    with database.connect() as conn:
+        result = ledger_service.handle_utterance(conn, shop_id, transcript, confidence)
+    result["transcript"] = transcript
+    return _record(result, started)
+
+
+@router.post("/resolve")
+def resolve(body: ResolveRequest, shop_id: int = Depends(current_shop_id)) -> dict:
+    phone = None
+    if body.customer_phone:
+        try:
+            phone = normalize_phone(body.customer_phone)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+    with database.connect() as conn:
+        return ledger_service.apply_resolution(
+            conn, shop_id, body.idempotency_key, customer_id=body.customer_id,
+            create_customer=body.create_customer, customer_phone=phone, amounts=body.amounts,
+        )
 
 
 @router.post("/speak")
-async def speak(body: SpeakRequest, _account=Depends(require_account)) -> dict[str, str]:
-    if config.MOCK_MODE or not config.SARVAM_API_KEY:
-        raise HTTPException(
-            status_code=503,
-            detail="Server speech is disabled; use browser speech synthesis.",
-        )
-    try:
-        async with httpx.AsyncClient(timeout=45) as client:
-            response = await client.post(
-                f"{_SARVAM_BASE}/text-to-speech",
-                headers={
-                    "api-subscription-key": config.SARVAM_API_KEY,
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "inputs": [body.text],
-                    "target_language_code": body.language,
-                    "speaker": "meera",
-                    "model": "bulbul:v2",
-                    "speech_sample_rate": 22050,
-                },
-            )
-            response.raise_for_status()
-            result = response.json()
-    except httpx.HTTPError as error:
-        raise HTTPException(status_code=502, detail="Sarvam speech request failed") from error
-    audios = result.get("audios")
-    if not isinstance(audios, list) or not audios or not isinstance(audios[0], str):
-        raise HTTPException(status_code=502, detail="Sarvam returned no audio")
-    try:
-        base64.b64decode(audios[0], validate=True)
-    except ValueError as error:
-        raise HTTPException(status_code=502, detail="Sarvam returned invalid audio data") from error
-    return {"audio_base64": audios[0], "content_type": "audio/wav"}
+def speak(body: SpeakRequest) -> dict:
+    audio = voice_pipeline.synthesize(body.text, body.language)
+    if audio is None:
+        return {"fallback": "browser", "audio_base64": None, "content_type": None}
+    return {"fallback": None, "audio_base64": audio, "content_type": "audio/wav"}

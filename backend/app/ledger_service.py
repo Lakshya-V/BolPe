@@ -1,0 +1,541 @@
+"""Business logic: voice drafts -> resolution -> atomic group commit -> 10 s group undo."""
+
+import json
+import sqlite3
+import uuid
+from datetime import timedelta
+from urllib.parse import quote
+
+from fastapi import HTTPException
+
+from app import ledger_store, limits, metrics, timeutil, voice_pipeline
+from app.database import write_tx
+from app.money import UNIT_LABEL, format_qty, format_rupees, line_amount
+
+UNKNOWN_PROMPT = "Samajh nahi aaya. Aise boliye: 'Ramesh ko 2 kilo cheeni likh do'"
+WHO_PROMPT = "Kis customer ka khata hai? Naam ke saath dobara boliye"
+
+
+# ---------------------------------------------------------------- lookups
+
+def load_catalog(conn: sqlite3.Connection, shop_id: int) -> tuple[list[dict], list[dict]]:
+    customers = [dict(r) for r in conn.execute(
+        """SELECT id, name, phone, house, tag, is_doorstep, balance_paise FROM customers
+           WHERE shop_id = ? AND is_deleted = 0 ORDER BY name, id""", (shop_id,))]
+    items = [dict(r) for r in conn.execute(
+        """SELECT id, name, aliases, unit, unit_price_paise, cost_price_paise FROM items
+           WHERE shop_id = ? ORDER BY id""", (shop_id,))]
+    return customers, items
+
+
+def get_customer(conn: sqlite3.Connection, shop_id: int, customer_id: int, include_deleted: bool = False) -> dict | None:
+    row = conn.execute(
+        """SELECT id, name, phone, house, tag, is_doorstep, balance_paise, is_deleted, created_at, updated_at
+           FROM customers WHERE shop_id = ? AND id = ?""", (shop_id, customer_id)).fetchone()
+    if row is None or (row["is_deleted"] and not include_deleted):
+        return None
+    return dict(row)
+
+
+def customer_label(customer: dict) -> str:
+    descriptor = customer.get("house") or customer.get("tag")
+    if not descriptor and customer.get("phone"):
+        descriptor = f"…{customer['phone'][-4:]}"
+    return f"{customer['name']} ({descriptor})" if descriptor else customer["name"]
+
+
+def customer_view(customer: dict) -> dict:
+    return {
+        "id": customer["id"],
+        "name": customer["name"],
+        "label": customer_label(customer),
+        "phone": customer.get("phone"),
+        "house": customer.get("house"),
+        "tag": customer.get("tag"),
+        "is_doorstep": bool(customer.get("is_doorstep")),
+        "balance_paise": customer["balance_paise"],
+    }
+
+
+# ---------------------------------------------------------------- voice entry point
+
+def handle_utterance(conn: sqlite3.Connection, shop_id: int, text: str, confidence: float) -> dict:
+    customers, items = load_catalog(conn, shop_id)
+    parsed = voice_pipeline.parse_utterance(text, customers, items, confidence)
+    if parsed.intent == "unknown" and parsed.confidence >= limits.RETRY_CONFIDENCE and voice_pipeline.llm_available():
+        rewritten = voice_pipeline.llm_normalize(text)
+        if rewritten:
+            retry = voice_pipeline.parse_utterance(rewritten, customers, items, confidence)
+            if retry.intent != "unknown":
+                parsed = retry
+                metrics.incr("llm_rescues")
+
+    response = _empty_response(parsed.intent, parsed.confidence)
+    if not text.strip() or parsed.confidence < limits.RETRY_CONFIDENCE:
+        response.update(status="retry", prompt=voice_pipeline.RETRY_PROMPT)
+        return response
+
+    by_id = {c["id"]: c for c in customers}
+    intent = parsed.intent
+    if intent in voice_pipeline.LEDGER_INTENTS:
+        draft = {
+            "intent": intent,
+            "lines": parsed.lines,
+            "candidate_ids": parsed.customer_ids,
+            "customer_id": parsed.customer_ids[0] if len(parsed.customer_ids) == 1 else None,
+            "new_customer_name": parsed.new_customer_name,
+            "create_customer": False,
+            "customer_phone": None,
+            "amount_overrides": {},
+        }
+        key = uuid.uuid4().hex
+        now_iso = timeutil.to_iso(timeutil.now_utc())
+        with write_tx(conn):
+            conn.execute(
+                """INSERT INTO pending_entries (shop_id, idempotency_key, draft_json, status, created_at, updated_at)
+                   VALUES (?, ?, ?, 'pending', ?, ?)""",
+                (shop_id, key, json.dumps(draft), now_iso, now_iso),
+            )
+        result = resolve_draft(conn, shop_id, draft, parsed.confidence)
+        result["idempotency_key"] = key
+        return result
+
+    if intent in ("balance_query", "send_reminder"):
+        matches = [by_id[i] for i in parsed.customer_ids if i in by_id]
+        if len(matches) > 1:
+            response.update(status="disambiguate", options=[_option(c) for c in matches],
+                            prompt=" ya ".join(customer_label(c) for c in matches) + "?")
+            return response
+        if not matches:
+            name = parsed.new_customer_name
+            response.update(status="answer", answer=f"{name} list mein nahi hai." if name else WHO_PROMPT)
+            response["prompt"] = response["answer"]
+            return response
+        customer = matches[0]
+        response["customer"] = customer_view(customer)
+        if intent == "balance_query":
+            response.update(status="answer", answer=balance_sentence(customer))
+        else:
+            reminder = build_reminder(conn, shop_id, customer)
+            response.update(status="answer", reminder=reminder, answer=reminder["message"] if reminder["wa_link"]
+                            else reminder["error"])
+        response["prompt"] = response["answer"]
+        return response
+
+    if intent == "summary_query":
+        answer = summary_sentence(conn, shop_id)
+        response.update(status="answer", answer=answer, prompt=answer)
+        return response
+
+    if intent == "undo":
+        group_id = latest_undoable_group(conn, shop_id)
+        response.update(status="action", undo_group_id=group_id,
+                        prompt="Pichli entry undo karein?" if group_id else "Undo ke liye koi nayi entry nahi hai")
+        return response
+
+    if intent in ("confirm", "cancel"):
+        response.update(status="action", prompt="Theek hai" if intent == "confirm" else "Cancel kar diya")
+        return response
+
+    response.update(status="unknown", prompt=UNKNOWN_PROMPT)
+    return response
+
+
+def _empty_response(intent: str, confidence: float) -> dict:
+    live = voice_pipeline.live_voice_enabled()
+    return {
+        "status": "unknown",
+        "intent": intent,
+        "prompt": "",
+        "confidence": round(confidence, 2),
+        "voice_mode": "live" if live else "demo",
+        "demo_badge": None if live else limits.DEMO_BADGE,
+        "idempotency_key": None,
+        "customer": None,
+        "new_customer_name": None,
+        "options": [],
+        "lines": [],
+        "missing_amount_lines": [],
+        "totals": None,
+        "projected_balance_paise": None,
+        "advance_paise": 0,
+        "advance_warning": None,
+        "requires_advance_ack": False,
+        "answer": None,
+        "reminder": None,
+        "undo_group_id": None,
+    }
+
+
+def _option(customer: dict) -> dict:
+    return {"id": customer["id"], "label": customer_label(customer), "balance_paise": customer["balance_paise"]}
+
+
+# ---------------------------------------------------------------- draft resolution
+
+def resolve_draft(conn: sqlite3.Connection, shop_id: int, draft: dict, confidence: float = 1.0) -> dict:
+    """Compute amounts and the next edge status for a draft. Read-only."""
+    _, items = load_catalog(conn, shop_id)
+    items_by_id = {i["id"]: i for i in items}
+    response = _empty_response(draft["intent"], confidence)
+
+    lines, missing, sales, payments = [], [], 0, 0
+    for index, line in enumerate(draft["lines"]):
+        override = draft["amount_overrides"].get(str(index))
+        if line["item_id"] is not None:
+            item = items_by_id[line["item_id"]]
+            quantity = line["quantity_milli"]
+            amount = override or line["amount_paise"]
+            if amount is None and item["unit_price_paise"] is not None:
+                quantity = quantity or 1000
+                amount = line_amount(item["unit_price_paise"], quantity)
+            cost = (line_amount(item["cost_price_paise"], quantity)
+                    if item["cost_price_paise"] is not None and quantity else None)
+            if amount is None:
+                missing.append(index)
+            qty_text = f"{format_qty(quantity)} {UNIT_LABEL[item['unit']]} " if quantity else ""
+            lines.append({
+                "index": index, "entry_type": "credit_sale", "item_id": item["id"], "item_name": item["name"],
+                "quantity_milli": quantity, "unit": item["unit"], "amount_paise": amount,
+                "estimated_cost_paise": cost, "needs_amount": amount is None,
+                "description": f"{qty_text}{item['name']}",
+            })
+        else:
+            amount = override or line["amount_paise"]
+            lines.append({
+                "index": index, "entry_type": line["entry_type"], "item_id": None, "item_name": None,
+                "quantity_milli": None, "unit": None, "amount_paise": amount, "estimated_cost_paise": None,
+                "needs_amount": False,
+                "description": "Payment" if line["entry_type"] == "payment_received" else "Saman",
+            })
+        if amount:
+            if line["entry_type"] == "payment_received":
+                payments += amount
+            else:
+                sales += amount
+    response.update(lines=lines, missing_amount_lines=missing,
+                    totals={"credit_sale_paise": sales, "payment_paise": payments})
+
+    customer = get_customer(conn, shop_id, draft["customer_id"]) if draft.get("customer_id") else None
+    if customer is None and not draft.get("create_customer"):
+        candidates = [c for c in (get_customer(conn, shop_id, i) for i in draft["candidate_ids"]) if c]
+        if len(candidates) > 1:
+            response.update(status="disambiguate", options=[_option(c) for c in candidates],
+                            prompt=" ya ".join(customer_label(c) for c in candidates) + "?")
+        elif draft.get("new_customer_name"):
+            name = draft["new_customer_name"]
+            response.update(status="new_customer", new_customer_name=name,
+                            prompt=f"{name} list mein nahi hai. Naya customer jodein?")
+        else:
+            response.update(status="retry", prompt=WHO_PROMPT)
+        return response
+
+    if customer:
+        response["customer"] = customer_view(customer)
+        name, balance = customer["name"], customer["balance_paise"]
+    else:
+        name, balance = draft["new_customer_name"], 0
+        response["new_customer_name"] = name
+
+    if missing:
+        item_name = lines[missing[0]]["item_name"]
+        response.update(status="needs_amount", prompt=f"{item_name} ka rate save nahi hai—kitne rupaye likhne hain?")
+        return response
+
+    projected = balance + sales - payments
+    advance = -projected if payments > 0 and projected < 0 else 0
+    summary = f"{name}: " + ", ".join(_line_phrase(line) for line in lines)
+    response.update(status="ready", projected_balance_paise=projected, advance_paise=advance,
+                    requires_advance_ack=advance > 0)
+    if advance:
+        response["advance_warning"] = f"Advance balance {format_rupees(advance)} banega — Confirm karein?"
+        response["prompt"] = f"{summary}. {response['advance_warning']}"
+    else:
+        response["prompt"] = f"{summary}. {voice_pipeline.CONFIRM_PROMPT}"
+    return response
+
+
+def _line_phrase(line: dict) -> str:
+    amount = format_rupees(line["amount_paise"])
+    if line["entry_type"] == "payment_received":
+        return f"{amount} jama"
+    if line["item_id"] is not None:
+        return f"{line['description']} {amount} udhaar"
+    return f"{amount} udhaar"
+
+
+def _load_pending(conn: sqlite3.Connection, shop_id: int, key: str) -> sqlite3.Row:
+    row = conn.execute(
+        """SELECT id, draft_json, status, group_id, created_at FROM pending_entries
+           WHERE shop_id = ? AND idempotency_key = ?""", (shop_id, key)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Pending entry not found")
+    return row
+
+
+def _ensure_fresh(row: sqlite3.Row) -> None:
+    age = timeutil.now_utc() - timeutil.parse_iso(row["created_at"])
+    if age > timedelta(seconds=limits.PENDING_TTL_SECONDS):
+        raise HTTPException(status_code=409, detail="Entry purani ho gayi, dobara boliye")
+
+
+def apply_resolution(conn: sqlite3.Connection, shop_id: int, key: str, *, customer_id: int | None,
+                     create_customer: bool, customer_phone: str | None, amounts: dict[int, int]) -> dict:
+    with write_tx(conn):
+        row = _load_pending(conn, shop_id, key)
+        if row["status"] != "pending":
+            raise HTTPException(status_code=409, detail=f"Entry already {row['status']}")
+        _ensure_fresh(row)
+        draft = json.loads(row["draft_json"])
+        if customer_id is not None:
+            if get_customer(conn, shop_id, customer_id) is None:
+                raise HTTPException(status_code=404, detail="Customer not found")
+            draft.update(customer_id=customer_id, create_customer=False)
+        elif create_customer:
+            if not draft.get("new_customer_name"):
+                raise HTTPException(status_code=409, detail="No new customer name to add")
+            draft.update(customer_id=None, create_customer=True, customer_phone=customer_phone)
+        for index, paise in amounts.items():
+            if not 0 <= index < len(draft["lines"]):
+                raise HTTPException(status_code=422, detail=f"Line {index} does not exist")
+            draft["amount_overrides"][str(index)] = paise
+        conn.execute(
+            "UPDATE pending_entries SET draft_json = ?, updated_at = ? WHERE id = ? AND shop_id = ?",
+            (json.dumps(draft), timeutil.to_iso(timeutil.now_utc()), row["id"], shop_id),
+        )
+    result = resolve_draft(conn, shop_id, draft)
+    result["idempotency_key"] = key
+    return result
+
+
+# ---------------------------------------------------------------- commit / cancel / undo
+
+def commit(conn: sqlite3.Connection, shop_id: int, key: str, acknowledge_advance: bool) -> dict:
+    now = timeutil.now_utc()
+    with write_tx(conn):
+        row = _load_pending(conn, shop_id, key)
+        if row["status"] == "committed":
+            return _group_result(conn, shop_id, row["group_id"], replayed=True)
+        if row["status"] == "cancelled":
+            raise HTTPException(status_code=409, detail="Entry was cancelled")
+        _ensure_fresh(row)
+        draft = json.loads(row["draft_json"])
+        resolved = resolve_draft(conn, shop_id, draft)
+        if resolved["status"] != "ready":
+            raise HTTPException(status_code=409, detail={"code": "not_ready", "status": resolved["status"],
+                                                         "prompt": resolved["prompt"]})
+        if resolved["requires_advance_ack"] and not acknowledge_advance:
+            raise HTTPException(status_code=409, detail={"code": "advance_confirmation_required",
+                                                         "advance_warning": resolved["advance_warning"],
+                                                         "advance_paise": resolved["advance_paise"]})
+        if draft.get("create_customer"):
+            now_iso = timeutil.to_iso(now)
+            customer_id = conn.execute(
+                """INSERT INTO customers (shop_id, name, phone, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (shop_id, draft["new_customer_name"], draft.get("customer_phone"), now_iso, now_iso),
+            ).lastrowid
+        else:
+            customer_id = draft["customer_id"]
+        rows = [{
+            "entry_type": line["entry_type"],
+            "amount_paise": line["amount_paise"] if line["entry_type"] == "credit_sale" else -line["amount_paise"],
+            "item_id": line["item_id"],
+            "quantity_milli": line["quantity_milli"],
+            "estimated_cost_paise": line["estimated_cost_paise"],
+            "description": line["description"],
+        } for line in resolved["lines"]]
+        group_id = ledger_store.insert_group(conn, shop_id, customer_id, rows, now)
+        conn.execute(
+            "UPDATE pending_entries SET status = 'committed', group_id = ?, updated_at = ? WHERE id = ? AND shop_id = ?",
+            (group_id, timeutil.to_iso(now), row["id"], shop_id),
+        )
+        result = _group_result(conn, shop_id, group_id, replayed=False)
+    metrics.incr("ledger_commits")
+    return result
+
+
+def cancel(conn: sqlite3.Connection, shop_id: int, key: str) -> dict:
+    with write_tx(conn):
+        row = _load_pending(conn, shop_id, key)
+        if row["status"] == "committed":
+            raise HTTPException(status_code=409, detail="Entry already committed; use undo")
+        conn.execute(
+            "UPDATE pending_entries SET status = 'cancelled', updated_at = ? WHERE id = ? AND shop_id = ?",
+            (timeutil.to_iso(timeutil.now_utc()), row["id"], shop_id),
+        )
+    return {"idempotency_key": key, "status": "cancelled"}
+
+
+def undo(conn: sqlite3.Connection, shop_id: int, group_id: str) -> dict:
+    now = timeutil.now_utc()
+    with write_tx(conn):
+        rows = conn.execute(
+            "SELECT id, entry_type, created_at FROM ledger_entries WHERE shop_id = ? AND group_id = ?",
+            (shop_id, group_id),
+        ).fetchall()
+        if not rows:
+            raise HTTPException(status_code=404, detail="Entry group not found")
+        if any(r["entry_type"] == "reversal" for r in rows):
+            raise HTTPException(status_code=409, detail="Reversal ko undo nahi kar sakte")
+        already = conn.execute(
+            """SELECT 1 FROM ledger_entries r JOIN ledger_entries o ON r.reversal_of_id = o.id
+               WHERE r.shop_id = ? AND o.shop_id = ? AND o.group_id = ? LIMIT 1""",
+            (shop_id, shop_id, group_id),
+        ).fetchone()
+        if already:
+            raise HTTPException(status_code=409, detail="Ye entry pehle hi undo ho chuki hai")
+        committed_at = min(timeutil.parse_iso(r["created_at"]) for r in rows)
+        if now - committed_at > timedelta(seconds=limits.UNDO_WINDOW_SECONDS):
+            raise HTTPException(status_code=409, detail=f"Undo ka samay ({limits.UNDO_WINDOW_SECONDS} second) nikal gaya")
+        reversal_group, customer_id = ledger_store.reverse_group(conn, shop_id, group_id, now)
+        customer = get_customer(conn, shop_id, customer_id, include_deleted=True)
+    metrics.incr("ledger_undos")
+    return {"undone_group_id": group_id, "reversal_group_id": reversal_group,
+            "customer": customer_view(customer), "balance_paise": customer["balance_paise"]}
+
+
+def latest_undoable_group(conn: sqlite3.Connection, shop_id: int) -> str | None:
+    row = conn.execute(
+        """SELECT o.group_id, MIN(o.created_at) AS created_at FROM ledger_entries o
+           WHERE o.shop_id = ? AND o.entry_type <> 'reversal'
+             AND NOT EXISTS (SELECT 1 FROM ledger_entries r WHERE r.shop_id = o.shop_id AND r.reversal_of_id = o.id)
+           GROUP BY o.group_id ORDER BY MAX(o.id) DESC LIMIT 1""",
+        (shop_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    age = timeutil.now_utc() - timeutil.parse_iso(row["created_at"])
+    return row["group_id"] if age <= timedelta(seconds=limits.UNDO_WINDOW_SECONDS) else None
+
+
+def _group_result(conn: sqlite3.Connection, shop_id: int, group_id: str, replayed: bool) -> dict:
+    entries = [dict(r) for r in conn.execute(
+        """SELECT id, customer_id, entry_type, amount_paise, item_id, quantity_milli, estimated_cost_paise,
+                  description, created_at FROM ledger_entries
+           WHERE shop_id = ? AND group_id = ? ORDER BY id""", (shop_id, group_id))]
+    customer = get_customer(conn, shop_id, entries[0]["customer_id"], include_deleted=True)
+    committed_at = timeutil.parse_iso(entries[0]["created_at"])
+    return {
+        "group_id": group_id,
+        "replayed": replayed,
+        "entries": entries,
+        "customer": customer_view(customer),
+        "balance_paise": customer["balance_paise"],
+        "undo_expires_at": timeutil.to_iso(committed_at + timedelta(seconds=limits.UNDO_WINDOW_SECONDS)),
+    }
+
+
+# ---------------------------------------------------------------- answers & reminders
+
+def balance_sentence(customer: dict) -> str:
+    balance = customer["balance_paise"]
+    if balance > 0:
+        return f"{customer['name']} ka {format_rupees(balance)} baaki hai."
+    if balance < 0:
+        return f"{customer['name']} ka {format_rupees(-balance)} advance hai."
+    return f"{customer['name']} ka koi baaki nahi hai."
+
+
+def summary_sentence(conn: sqlite3.Connection, shop_id: int) -> str:
+    """Phase 1 template built only from SQL results. Phase 4 may let the LLM rephrase these numbers."""
+    stats = analytics_summary(conn, shop_id)
+    today = stats["today"]
+    return (f"Aaj {format_rupees(today['credit_sales_paise'])} ka udhaar likha gaya aur "
+            f"{format_rupees(today['payments_paise'])} jama hue. "
+            f"Kul baaki {format_rupees(stats['total_outstanding_paise'])} hai.")
+
+
+def build_reminder(conn: sqlite3.Connection, shop_id: int, customer: dict) -> dict:
+    shop = conn.execute("SELECT name, upi_id FROM shops WHERE id = ?", (shop_id,)).fetchone()
+    if not customer.get("phone"):
+        return {"wa_link": None, "message": None, "error": f"{customer['name']} ka phone number save nahi hai."}
+    if customer["balance_paise"] <= 0:
+        return {"wa_link": None, "message": None, "error": f"{customer['name']} ka koi baaki nahi hai."}
+    message = (f"Namaste {customer['name']} ji, {shop['name']} mein aapka "
+               f"{format_rupees(customer['balance_paise'])} baaki hai. Kripya jaldi bhugtaan karein.")
+    if shop["upi_id"]:
+        message += f" UPI: {shop['upi_id']}"
+    digits = "".join(ch for ch in customer["phone"] if ch.isdigit())
+    return {"wa_link": f"https://wa.me/{digits}?text={quote(message, safe='')}", "message": message, "error": None}
+
+
+# ---------------------------------------------------------------- analytics
+
+def aging_buckets(conn: sqlite3.Connection, shop_id: int, customer_id: int | None = None) -> dict:
+    """Age each positive balance FIFO: payments clear the oldest unreversed sales first."""
+    now = timeutil.now_utc()
+    buckets = {"0_7_days": 0, "8_30_days": 0, "30_plus_days": 0}
+    params: list = [shop_id]
+    where = "shop_id = ? AND balance_paise > 0"
+    if customer_id is not None:
+        where += " AND id = ?"
+        params.append(customer_id)
+    balances = {r["id"]: r["balance_paise"] for r in conn.execute(f"SELECT id, balance_paise FROM customers WHERE {where}", params)}
+    if not balances:
+        return buckets
+    sales = conn.execute(
+        """SELECT o.customer_id, o.amount_paise, o.created_at FROM ledger_entries o
+           WHERE o.shop_id = ? AND o.entry_type = 'credit_sale'
+             AND NOT EXISTS (SELECT 1 FROM ledger_entries r WHERE r.shop_id = o.shop_id AND r.reversal_of_id = o.id)
+           ORDER BY o.customer_id, o.created_at DESC, o.id DESC""",
+        (shop_id,),
+    ).fetchall()
+    remaining = dict(balances)
+    for sale in sales:
+        left = remaining.get(sale["customer_id"], 0)
+        if left <= 0:
+            continue
+        portion = min(left, sale["amount_paise"])
+        remaining[sale["customer_id"]] = left - portion
+        days = (now - timeutil.parse_iso(sale["created_at"])).days
+        key = "0_7_days" if days <= 7 else "8_30_days" if days <= 30 else "30_plus_days"
+        buckets[key] += portion
+    return buckets
+
+
+def analytics_summary(conn: sqlite3.Connection, shop_id: int) -> dict:
+    now = timeutil.now_utc()
+    today = timeutil.ist_day(now)
+    week_start = timeutil.ist_day(now - timedelta(days=6))
+    month_start = timeutil.ist_day(now - timedelta(days=29))
+
+    def window(start: str) -> dict:
+        row = conn.execute(
+            """SELECT COALESCE(SUM(credit_sales_paise), 0) AS s, COALESCE(SUM(payments_paise), 0) AS p,
+                      COALESCE(SUM(costed_sales_paise), 0) AS cs, COALESCE(SUM(estimated_cost_paise), 0) AS c,
+                      COALESCE(SUM(entry_count), 0) AS n
+               FROM daily_summaries WHERE shop_id = ? AND day >= ?""", (shop_id, start)).fetchone()
+        return {"credit_sales_paise": row["s"], "payments_paise": row["p"], "costed_sales_paise": row["cs"],
+                "estimated_cost_paise": row["c"], "entry_count": row["n"]}
+
+    balances = conn.execute(
+        """SELECT COALESCE(SUM(CASE WHEN balance_paise > 0 THEN balance_paise END), 0) AS due,
+                  COALESCE(SUM(CASE WHEN balance_paise < 0 THEN -balance_paise END), 0) AS adv,
+                  COUNT(CASE WHEN balance_paise > 0 THEN 1 END) AS debtors,
+                  COUNT(CASE WHEN is_deleted = 0 THEN 1 END) AS active
+           FROM customers WHERE shop_id = ?""", (shop_id,)).fetchone()
+    month = window(month_start)
+    top_items = [dict(r) for r in conn.execute(
+        """SELECT i.id AS item_id, i.name, i.unit, s.quantity_milli, s.sales_paise FROM item_stats s
+           JOIN items i ON i.id = s.item_id AND i.shop_id = s.shop_id
+           WHERE s.shop_id = ? AND s.sales_paise > 0 ORDER BY s.sales_paise DESC LIMIT 5""", (shop_id,))]
+    return {
+        "today": window(today),
+        "last_7_days": window(week_start),
+        "last_30_days": month,
+        "total_outstanding_paise": balances["due"],
+        "total_advance_paise": balances["adv"],
+        "customers_with_dues": balances["debtors"],
+        "active_customers": balances["active"],
+        "aging": aging_buckets(conn, shop_id),
+        "margin_on_sales": {
+            "label": "Margin on Sales",
+            "period_days": 30,
+            "costed_sales_paise": month["costed_sales_paise"],
+            "estimated_cost_paise": month["estimated_cost_paise"],
+            "margin_paise": month["costed_sales_paise"] - month["estimated_cost_paise"],
+            "note": "Only items with a saved cost price. Udhaar is unpaid credit, not cash profit.",
+        },
+        "top_items": top_items,
+    }

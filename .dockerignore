@@ -25,7 +25,6 @@ data/
 **/node_modules
 frontend/dist
 backend/static
-# Current Vite outDir; remove once the build targets backend/static/
 backend/app/static
 
 # Not needed in the image

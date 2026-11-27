@@ -1,53 +1,708 @@
+"""BolPe voice pipeline.
+
+* `parse_utterance` is a pure, deterministic Hinglish / Hindi / Tamil parser (MOCK_MODE and
+  the first pass in live mode). All quantity and money math happens here in Python.
+* `transcribe`, `llm_normalize`, `synthesize` are Sarvam (or OpenAI LLM) hooks. Each call is
+  capped at UPSTREAM_TIMEOUT_SECONDS and returns None on any failure so callers fall back to
+  browser speech / text input. They never run when MOCK_MODE=true or keys are blank.
+* Nothing here logs transcripts, audio, or keys.
+"""
+
+from __future__ import annotations
+
+import logging
 import re
+import struct
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
+import httpx
 
-_AMOUNT_PATTERN = re.compile(
-    r"(?<!\w)(?:₹\s*)?(\d[\d,]*(?:\.\d{1,2})?)(?:\s*(?:rupees?|rs\.?|rupaye|rupee))?\b",
-    re.IGNORECASE,
+from app import config, limits, metrics
+from app.money import to_milli, to_paise
+
+log = logging.getLogger("bolpe.voice")
+
+RETRY_PROMPT = "Awaaz saaf nahi aayi, dobara boliye"
+CONFIRM_PROMPT = "Confirm karein?"
+LEDGER_INTENTS = frozenset({"credit_sale", "payment_received", "mixed_entry"})
+INTENTS = (
+    "credit_sale", "payment_received", "mixed_entry", "balance_query", "summary_query",
+    "send_reminder", "undo", "confirm", "cancel", "unknown",
 )
-_IN_WORDS = (
-    "received", "got", "earned", "income", "mila", "mili", "aaya", "aaye",
-    "jama", "vasool", "vaanginen", "வரவு",
+
+DEMO_PRESETS = [
+    {"id": "mixed_correction", "label": "Correction + jama", "language": "hi-IN", "confidence": 0.95,
+     "text": "Ramesh Gupta ko 2 kilo cheeni, nahi, 5 kilo kar do, aur 300 kaat lo"},
+    {"id": "duplicate_name", "label": "Do Ramesh", "language": "hi-IN", "confidence": 0.93,
+     "text": "Ramesh ko aadha kilo toor dal likh do"},
+    {"id": "tamil_sale", "label": "Tamil", "language": "ta-IN", "confidence": 0.9,
+     "text": "கார்த்திக் இரண்டு கிலோ சர்க்கரை"},
+    {"id": "hindi_payment", "label": "Hindi jama", "language": "hi-IN", "confidence": 0.92,
+     "text": "रमेश गुप्ता ने ५०० रुपये जमा किए"},
+    {"id": "new_customer", "label": "Naya customer", "language": "hi-IN", "confidence": 0.9,
+     "text": "Mahesh ko dedh kilo atta likh do"},
+    {"id": "unknown_price", "label": "Rate nahi", "language": "hi-IN", "confidence": 0.9,
+     "text": "Priya Nair ko 1 litre sunflower oil"},
+    {"id": "advance", "label": "Advance", "language": "hi-IN", "confidence": 0.94,
+     "text": "Anjali Verma ne 500 rupaye diye"},
+    {"id": "noisy", "label": "Noisy clip", "language": "hi-IN", "confidence": 0.41,
+     "text": "r... ko ... kilo ..."},
+]
+
+# ---------------------------------------------------------------- vocabulary
+
+_NATIVE = {
+    # Hindi (Devanagari)
+    "चीनी": "cheeni", "शक्कर": "cheeni", "आटा": "atta", "तूर": "toor", "अरहर": "arhar", "दाल": "dal",
+    "दूध": "doodh", "तेल": "tel", "किलो": "kilo", "ग्राम": "gram", "लीटर": "litre",
+    "रुपये": "rupaye", "रुपए": "rupaye", "रुपया": "rupaye", "नहीं": "nahi", "नही": "nahi", "और": "aur",
+    "काट": "kaat", "काटो": "kaato", "लो": "lo", "कर": "kar", "करो": "karo", "दो": "do", "एक": "ek",
+    "तीन": "teen", "चार": "char", "पांच": "paanch", "पाँच": "paanch", "छह": "chhe", "सात": "saat",
+    "आठ": "aath", "नौ": "nau", "दस": "das", "बीस": "bees", "पचास": "pachaas", "सौ": "sau",
+    "हज़ार": "hazaar", "हजार": "hazaar", "आधा": "aadha", "पाव": "paav", "डेढ़": "dedh", "डेढ": "dedh",
+    "ढाई": "dhai", "सवा": "sawa", "पौने": "paune", "को": "ko", "के": "ke", "का": "ka", "की": "ki",
+    "ने": "ne", "से": "se", "खाते": "khate", "खाता": "khata", "में": "mein", "लिख": "likh",
+    "लिखो": "likho", "उधार": "udhaar", "जमा": "jama", "दिए": "diye", "दिये": "diye", "दिया": "diya",
+    "मिले": "mile", "मिला": "mila", "बाकी": "baaki", "बाक़ी": "baaki", "कितना": "kitna",
+    "कितने": "kitne", "हाँ": "haan", "हां": "haan", "ठीक": "theek", "है": "hai", "वापस": "wapas",
+    "रद्द": "cancel", "वाले": "wale", "वाला": "wala", "भेजो": "bhejo", "याद": "yaad", "आज": "aaj",
+    "बिक्री": "bikri", "गलत": "galat", "पिछला": "pichla", "रमेश": "ramesh", "गुप्ता": "gupta",
+    "यादव": "yadav", "सुनीता": "sunita", "प्रिया": "priya", "गीता": "geeta",
+    # Tamil
+    "சர்க்கரை": "cheeni", "சக்கரை": "cheeni", "கிலோ": "kilo", "கிராம்": "gram", "லிட்டர்": "litre",
+    "ரூபாய்": "rupaye", "ரூபா": "rupaye", "பால்": "doodh", "பருப்பு": "dal", "துவரம்": "toor",
+    "மாவு": "atta", "கோதுமை": "atta", "எண்ணெய்": "tel", "இல்லை": "nahi", "இல்ல": "nahi",
+    "வேண்டாம்": "vendam", "ஒன்று": "onnu", "ஒரு": "onnu", "இரண்டு": "rendu", "ரெண்டு": "rendu",
+    "மூன்று": "moonu", "மூணு": "moonu", "நான்கு": "naalu", "நாலு": "naalu", "ஐந்து": "anju",
+    "அஞ்சு": "anju", "பத்து": "pathu", "நூறு": "nooru", "ஆயிரம்": "aayiram", "இருநூறு": "200",
+    "முன்னூறு": "300", "நானூறு": "400", "ஐநூறு": "500", "ஐந்நூறு": "500", "அரை": "arai",
+    "கால்": "kaal", "ஒன்றரை": "onnarai", "இரண்டரை": "rendarai", "கொடுத்தார்": "koduthar",
+    "கொடுத்தாங்க": "koduthar", "குடுத்தாரு": "koduthar", "வரவு": "jama", "கடன்": "udhaar",
+    "எழுது": "likh", "எழுதுங்க": "likh", "பாக்கி": "baaki", "எவ்வளவு": "kitna", "ஆமா": "haan",
+    "ஆமாம்": "haan", "சரி": "seri", "மற்றும்": "aur", "அப்புறம்": "aur", "ரமேஷ்": "ramesh",
+    "கார்த்திக்": "karthik", "குப்தா": "gupta", "யாதவ்": "yadav", "லட்சுமி": "lakshmi",
+}
+_LEXICON = {unicodedata.normalize("NFC", k): v for k, v in _NATIVE.items()}
+_STEMS = sorted((k for k in _LEXICON if len(k) >= 3), key=len, reverse=True)
+_NATIVE_DIGITS = str.maketrans("०१२३४५६७८९௦௧௨௩௪௫௬௭௮௯", "01234567890123456789")
+
+_NUMBER_WORDS = {
+    "ek": 1, "one": 1, "onnu": 1, "do": 2, "two": 2, "rendu": 2, "teen": 3, "three": 3, "moonu": 3,
+    "char": 4, "chaar": 4, "four": 4, "naalu": 4, "paanch": 5, "panch": 5, "five": 5, "anju": 5,
+    "chhe": 6, "chhah": 6, "six": 6, "aaru": 6, "saat": 7, "seven": 7, "ezhu": 7, "aath": 8,
+    "eight": 8, "ettu": 8, "nau": 9, "nine": 9, "ombodhu": 9, "das": 10, "ten": 10, "pathu": 10,
+    "gyarah": 11, "barah": 12, "pandrah": 15, "bees": 20, "twenty": 20, "pachees": 25, "tees": 30,
+    "thirty": 30, "chalees": 40, "chalis": 40, "forty": 40, "pachaas": 50, "pachas": 50, "fifty": 50,
+    "sattar": 70, "assi": 80, "nabbe": 90,
+}
+_AMBIGUOUS_NUMBER_WORDS = {"do", "ek"}  # "kar do" / "ek baat": numeric only before a unit, rupees, or item
+_MULTIPLIERS = {"sau": 100, "hundred": 100, "nooru": 100, "hazaar": 1000, "hazar": 1000,
+                "thousand": 1000, "aayiram": 1000}
+_FRACTIONS = {
+    "aadha": "0.5", "adha": "0.5", "aada": "0.5", "aadhi": "0.5", "half": "0.5", "arai": "0.5",
+    "paav": "0.25", "pav": "0.25", "pau": "0.25", "quarter": "0.25", "kaal": "0.25",
+    "dedh": "1.5", "dedha": "1.5", "dhed": "1.5", "onnarai": "1.5",
+    "dhai": "2.5", "dhaai": "2.5", "adhai": "2.5", "rendarai": "2.5",
+}
+_UNITS = {  # spoken unit -> (base unit, factor into base)
+    "kilo": ("kg", Decimal(1)), "kg": ("kg", Decimal(1)), "kgs": ("kg", Decimal(1)), "kilogram": ("kg", Decimal(1)),
+    "gram": ("kg", Decimal("0.001")), "grams": ("kg", Decimal("0.001")), "gm": ("kg", Decimal("0.001")),
+    "gms": ("kg", Decimal("0.001")), "g": ("kg", Decimal("0.001")),
+    "litre": ("l", Decimal(1)), "liter": ("l", Decimal(1)), "ltr": ("l", Decimal(1)), "lit": ("l", Decimal(1)),
+    "l": ("l", Decimal(1)), "ml": ("l", Decimal("0.001")),
+    "packet": ("pc", Decimal(1)), "pkt": ("pc", Decimal(1)), "piece": ("pc", Decimal(1)), "pc": ("pc", Decimal(1)),
+}
+_CURRENCY = {"rupaye", "rupay", "rupaiye", "rupaiya", "rupiya", "rupya", "rupees", "rupee", "rs", "inr", "₹"}
+_CURRENCY_PREFIX = {"₹", "rs", "inr"}
+_AMOUNT_SUFFIX = {"ka", "ki", "ke"}
+_SEPARATORS = {",", "aur", "and", "phir", "fir", "plus"}
+_CORRECTION = {"nahi", "nahin", "nai", "illa", "matlab", "sorry", "actually", "no"}
+_PAYMENT_CUES = {"jama", "kaat", "kaato", "kato", "katlo", "kaatlo", "mile", "mila", "mili", "payment",
+                 "paid", "vasool", "vasooli", "wapas", "received", "koduthar"}
+_SALE_CUES = {"likh", "likho", "likhna", "likhdo", "udhaar", "udhar", "udhari", "liya", "liye", "li",
+              "le", "kadan", "becha", "bech"}
+_GIVE = {"diye", "diya", "di", "de"}  # payment with "ne"/"se", sale with "ko"
+_UNDO = {"undo", "galti", "galat", "pichla", "pichli", "hatao", "hata", "mitao"}
+_CANCEL = {"cancel", "rehne", "mat", "vendam", "chhodo", "chodo"}
+_CANCEL_ALONE = {"nahi", "nahin", "no", "illa"}
+_CONFIRM = {"haan", "ha", "han", "haa", "haanji", "confirm", "theek", "thik", "sahi", "yes", "ok",
+            "okay", "aamaa", "aama", "seri", "pakka", "done"}
+_CONFIRM_FILLER = {"ji", "hai", "karo", "kar", "do", "kardo", "bilkul", "save", "likh", "likho", "please"}
+_REMINDER = {"reminder", "remind", "yaad", "whatsapp", "message", "msg"}
+_BALANCE = {"baaki", "baki", "balance", "hisaab", "hisab", "bakaya", "kitna", "kitne", "kitni"}
+_SUMMARY = {"aaj", "bikri", "sale", "sales", "summary", "kul", "total", "hafte", "hafta", "mahine",
+            "kamai", "margin", "sabse", "dhanda"}
+_TAG_SUFFIX = {"wale", "wala", "waale", "waala", "wali"}
+_FILLERS = {"ko", "ke", "ka", "ki", "ne", "se", "ji", "khate", "khata", "khaate", "khaata", "mein", "me",
+            "main", "bhai", "bhaiya", "saab", "sahab", "didi", "aunty", "uncle", "abhi", "kar", "karo",
+            "kardo", "lo", "dena", "hai", "ho", "saman", "samaan", "maal", "naam", "pe", "par", "please",
+            "jodo", "add", "naya", "nayi", "bhi", "toh", "to", "the", "a", "of", "for", "__house__",
+            "__tag__", "kiye", "kiya", "gaya", "gayi", "bhejo", "bhej", "dijiye", "do"}
+_VOCAB = (set(_NUMBER_WORDS) | set(_MULTIPLIERS) | set(_FRACTIONS) | set(_UNITS) | _CURRENCY | _SEPARATORS
+          | _CORRECTION | _PAYMENT_CUES | _SALE_CUES | _GIVE | _UNDO | _CANCEL | _CONFIRM | _REMINDER
+          | _BALANCE | _SUMMARY | _TAG_SUFFIX | _FILLERS | {"sawa", "paune"})
+_GENERIC_HOUSE = re.compile(r"(?<![a-z0-9])[a-z]{1,2}\s*-\s*\d{1,4}(?!\d)")
+_NUMERIC = {"qty", "amt", "bare"}
+
+
+# ---------------------------------------------------------------- data shapes
+
+@dataclass
+class _Atom:
+    kind: str  # qty | amt | bare | item | word
+    value: Decimal | None = None
+    item_id: int | None = None
+    word: str = ""
+
+
+@dataclass
+class _Line:
+    entry_type: str | None
+    item_id: int | None = None
+    quantity: Decimal | None = None
+    amount: Decimal | None = None
+    bare: Decimal | None = None
+
+
+@dataclass
+class ParseResult:
+    intent: str
+    confidence: float
+    lines: list[dict] = field(default_factory=list)
+    customer_ids: list[int] = field(default_factory=list)
+    new_customer_name: str | None = None
+
+
+# ---------------------------------------------------------------- normalisation
+
+def _normalize_text(text: str) -> str:
+    text = unicodedata.normalize("NFC", text).translate(_NATIVE_DIGITS).lower()
+    text = text.replace("₹", " ₹ ")
+    text = re.sub(r"[,;।|]", " , ", text)
+    text = re.sub(r"(?<!\d)\.|\.(?!\d)", " ", text)
+    return re.sub(r"[!?\"'()\[\]{}:…]", " ", text)
+
+
+def _tokenize(text: str) -> list[str]:
+    text = text.replace("-", " ").replace("/", " ")
+    text = re.sub(r"(?<=\d)(?=[^\d\s.,])|(?<=[^\d\s.,₹])(?=\d)", " ", text)
+    tokens: list[str] = []
+    for raw in text.split():
+        if raw in _LEXICON:
+            tokens.extend(_LEXICON[raw].split())
+        elif raw.isascii():
+            tokens.append(raw)
+        else:
+            stem = next((s for s in _STEMS if raw.startswith(s)), None)
+            if stem:
+                tokens.extend(_LEXICON[stem].split())
+                if raw.endswith("க்கு"):  # Tamil dative "to"
+                    tokens.append("ko")
+            else:
+                tokens.append(raw)
+    return tokens
+
+
+def _house_pattern(house: str | None) -> re.Pattern | None:
+    if not house:
+        return None
+    match = re.fullmatch(r"\s*([a-z]{1,3})\s*[-/ ]?\s*(\d{1,4})\s*", house.lower())
+    if not match:
+        return None
+    return re.compile(rf"(?<![a-z0-9]){match.group(1)}\s*-?\s*{match.group(2)}(?!\d)")
+
+
+def _is_number(token: str) -> bool:
+    try:
+        Decimal(token)
+    except InvalidOperation:
+        return False
+    return token[0].isdigit()
+
+
+def _name_like(token: str) -> bool:
+    return len(token) >= 2 and all(unicodedata.category(ch)[0] in "LM" for ch in token)
+
+
+# ---------------------------------------------------------------- number reading
+
+def _read_number(tokens: list[str], i: int, ok_after) -> tuple[Decimal | None, int]:
+    """Read a number starting at tokens[i]; return (value, next index) or (None, i)."""
+    n = len(tokens)
+    token = tokens[i]
+    if _is_number(token):
+        value, j = Decimal(token), i + 1
+        if j < n and tokens[j] in _MULTIPLIERS:
+            value, j = value * _MULTIPLIERS[tokens[j]], j + 1
+        return value, j
+    if token in ("sawa", "paune"):
+        delta = Decimal("0.25") if token == "sawa" else Decimal("-0.25")
+        if i + 1 < n:
+            inner, j = _read_number(tokens, i + 1, ok_after)
+            if inner is not None:
+                return inner + delta, j
+        return (Decimal("1.25"), i + 1) if token == "sawa" else (None, i)
+    if token in _FRACTIONS:
+        value, j = Decimal(_FRACTIONS[token]), i + 1
+        if j < n and tokens[j] in _MULTIPLIERS:  # dedh sau = 150
+            value, j = value * _MULTIPLIERS[tokens[j]], j + 1
+        return value, j
+    if token in _NUMBER_WORDS or token in _MULTIPLIERS:
+        total = current = 0
+        words: list[str] = []
+        j = i
+        while j < n and (tokens[j] in _NUMBER_WORDS or tokens[j] in _MULTIPLIERS):
+            word = tokens[j]
+            if word in _NUMBER_WORDS:
+                current += _NUMBER_WORDS[word]
+            else:
+                current = (current or 1) * _MULTIPLIERS[word]
+                if _MULTIPLIERS[word] >= 1000:
+                    total, current = total + current, 0
+            words.append(word)
+            j += 1
+        if len(words) == 1 and words[0] in _AMBIGUOUS_NUMBER_WORDS and not ok_after(j):
+            return None, i
+        return Decimal(total + current), j
+    return None, i
+
+
+def _atoms(seg: list[str], alias_map: dict[str, int]) -> list[_Atom]:
+    atoms: list[_Atom] = []
+    n = len(seg)
+
+    def ok_after(j: int) -> bool:
+        return j < n and (seg[j] in _UNITS or seg[j] in _CURRENCY or seg[j] in _MULTIPLIERS or seg[j] in alias_map)
+
+    currency_prefix = False
+    i = 0
+    while i < n:
+        token = seg[i]
+        if token in _CURRENCY_PREFIX and i + 1 < n and (_is_number(seg[i + 1]) or seg[i + 1] in _NUMBER_WORDS):
+            currency_prefix, i = True, i + 1
+            continue
+        value, j = _read_number(seg, i, ok_after)
+        if value is not None:
+            after = seg[j] if j < n else None
+            if after in _UNITS:
+                _, factor = _UNITS[after]
+                atoms.append(_Atom("qty", value * factor))
+                j += 1
+            elif after in _CURRENCY or after in _AMOUNT_SUFFIX or currency_prefix:
+                atoms.append(_Atom("amt", value))
+                if after in _CURRENCY or after in _AMOUNT_SUFFIX:
+                    j += 1
+            else:
+                atoms.append(_Atom("bare", value))
+            currency_prefix, i = False, j
+            continue
+        item_id = alias_map.get(token)
+        if item_id is not None and not (i + 1 < n and seg[i + 1] in _TAG_SUFFIX):
+            atoms.append(_Atom("item", item_id=item_id))
+        else:
+            atoms.append(_Atom("word", word=token))
+        i += 1
+    return atoms
+
+
+def _attach(line: _Line, atom: _Atom, seg_payment: bool) -> bool:
+    if atom.kind == "qty":
+        if line.quantity is None and line.bare is None:
+            line.quantity = atom.value
+            return True
+        return False
+    if atom.kind == "amt":
+        if line.amount is None and not seg_payment:
+            line.amount = atom.value
+            return True
+        return False
+    if line.quantity is None and line.bare is None:
+        line.bare = atom.value
+        return True
+    if line.amount is None and not seg_payment:
+        line.amount = atom.value
+        return True
+    return False
+
+
+def _segment_lines(atoms: list[_Atom], seg_payment: bool) -> tuple[list[_Line], list[_Atom]]:
+    """Pair quantities/amounts with items. Supports '2 kilo cheeni' and 'cheeni 2 kilo' styles."""
+    numeric_idx = [k for k, a in enumerate(atoms) if a.kind in _NUMERIC]
+    item_idx = [k for k, a in enumerate(atoms) if a.kind == "item"]
+    prefix = bool(numeric_idx and item_idx and numeric_idx[0] < item_idx[0])
+    lines: list[_Line] = []
+    loose: list[_Atom] = []
+    pending: list[_Atom] = []
+    nums_since_item = 0
+    for atom in atoms:
+        if atom.kind == "item":
+            if lines and lines[-1].item_id == atom.item_id and nums_since_item == 0 and not pending:
+                continue  # "toor dal", "sunflower oil"
+            line = _Line("credit_sale", item_id=atom.item_id)
+            for p in pending:
+                if not _attach(line, p, seg_payment):
+                    loose.append(p)
+            pending = []
+            lines.append(line)
+            nums_since_item = 0
+        elif atom.kind in _NUMERIC:
+            nums_since_item += 1
+            if prefix:
+                pending.append(atom)
+            elif lines:
+                if not _attach(lines[-1], atom, seg_payment):
+                    loose.append(atom)
+            else:
+                loose.append(atom)
+    for p in pending:
+        if not (lines and _attach(lines[-1], p, seg_payment)):
+            loose.append(p)
+    return lines, loose
+
+
+def _split_segments(tokens: list[str]) -> list[tuple[list[str], bool]]:
+    """Split on separators; a segment right after 'nahi'/'matlab' is a correction."""
+    segments: list[tuple[list[str], bool]] = []
+    current: list[str] = []
+    correction = pending_correction = False
+    for token in tokens:
+        if token in _SEPARATORS or token in _CORRECTION:
+            if current:
+                segments.append((current, correction))
+            current = []
+            if token in _CORRECTION:
+                pending_correction = True
+            continue
+        if not current:
+            correction, pending_correction = pending_correction, False
+        current.append(token)
+    if current:
+        segments.append((current, correction))
+    return segments
+
+
+# ---------------------------------------------------------------- customers
+
+def _name_tokens(name: str) -> list[str]:
+    return [t for t in re.split(r"[^\w]+", unicodedata.normalize("NFC", name).lower()) if t]
+
+
+def _match_customers(tokens: list[str], house_hits: set[int], tag_hits: set[int], customers: list[dict]) -> list[int]:
+    present = set(tokens)
+    strong: list[int] = []
+    weak: list[int] = []
+    for customer in customers:
+        parts = _name_tokens(customer["name"])
+        if not parts:
+            continue
+        if customer["id"] in house_hits or customer["id"] in tag_hits or all(p in present for p in parts):
+            strong.append(customer["id"])
+        elif parts[0] in present or any(p in present for p in parts[1:] if len(p) >= 4):
+            weak.append(customer["id"])
+    return strong or weak
+
+
+def _name_candidate(tokens: list[str], alias_map: dict[str, int]) -> str | None:
+    """First run of unknown name-like words before any number/item, e.g. 'Mahesh ko ...'."""
+    run: list[str] = []
+    for token in tokens:
+        stop = (token in _SEPARATORS or _is_number(token) or token in _NUMBER_WORDS
+                or token in _FRACTIONS or token in alias_map)
+        if stop:
+            break
+        if token not in _VOCAB and _name_like(token):
+            run.append(token)
+            if len(run) == 3:
+                break
+        elif run:
+            break
+    if not run:
+        return None
+    return " ".join(w.capitalize() if w.isascii() else w for w in run)[:60]
+
+
+# ---------------------------------------------------------------- main parser
+
+def parse_utterance(text: str, customers: list[dict], items: list[dict], confidence: float = 1.0) -> ParseResult:
+    """Deterministically extract intent, lines, and customer candidates. No I/O."""
+    confidence = max(0.0, min(1.0, float(confidence)))
+    normalized = _normalize_text(text or "")
+
+    house_hits: set[int] = set()
+    for customer in customers:
+        pattern = _house_pattern(customer.get("house"))
+        if pattern and pattern.search(normalized):
+            house_hits.add(customer["id"])
+            normalized = pattern.sub(" __house__ ", normalized)
+    normalized = _GENERIC_HOUSE.sub(" __house__ ", normalized)
+    tokens = _tokenize(normalized)
+    if not tokens:
+        return ParseResult("unknown", confidence)
+
+    tag_hits: set[int] = set()
+    for customer in customers:
+        tag = (customer.get("tag") or "").strip().lower()
+        if not tag:
+            continue
+        for k, token in enumerate(tokens):
+            if (token == tag and k + 1 < len(tokens) and tokens[k + 1] in _TAG_SUFFIX) or token in {
+                tag + s for s in _TAG_SUFFIX
+            }:
+                tag_hits.add(customer["id"])
+                tokens[k] = "__tag__"
+
+    items_by_id = {item["id"]: item for item in items}
+    alias_map: dict[str, int] = {}
+    for item in items:
+        for alias in [item["name"].lower(), *(item.get("aliases") or "").split(",")]:
+            alias = alias.strip().lower()
+            if alias and " " not in alias:
+                alias_map.setdefault(alias, item["id"])
+
+    present = set(tokens)
+    give_is_payment = bool(present & {"ne", "se"}) or "ko" not in present
+
+    def cue(seg_tokens: list[str]) -> str | None:
+        s = set(seg_tokens)
+        if s & _PAYMENT_CUES:
+            return "payment_received"
+        if s & _SALE_CUES:
+            return "credit_sale"
+        if s & _GIVE:
+            return "payment_received" if give_is_payment else "credit_sale"
+        return None
+
+    segments = _split_segments(tokens)
+    seg_cues = [cue(seg) for seg, _ in segments]
+    has_pay = "payment_received" in seg_cues
+    has_sale = "credit_sale" in seg_cues
+    default_money = "payment_received" if has_pay and not has_sale else "credit_sale"
+
+    lines: list[_Line] = []
+    any_numeric = False
+    for (seg, is_correction), seg_cue in zip(segments, seg_cues):
+        atoms = _atoms(seg, alias_map)
+        any_numeric = any_numeric or any(a.kind in _NUMERIC for a in atoms)
+        seg_payment = seg_cue == "payment_received"
+        seg_lines, loose = _segment_lines(atoms, seg_payment)
+        qtys = [a.value for a in loose if a.kind == "qty"]
+        money = [a.value for a in loose if a.kind in ("amt", "bare")]
+
+        if is_correction and lines:
+            prev = lines[-1]
+            if seg_lines:
+                first = seg_lines[0]
+                if prev.item_id is not None and first.quantity is None and first.bare is None and first.amount is None:
+                    first.quantity, first.bare = prev.quantity, prev.bare
+                lines[-1:] = seg_lines
+            elif prev.item_id is not None:
+                bares = [a.value for a in loose if a.kind == "bare"]
+                amts = [a.value for a in loose if a.kind == "amt"]
+                if qtys or bares:
+                    prev.quantity, prev.bare = (qtys or bares)[0], None
+                if amts:
+                    prev.amount = amts[0]
+            elif money:
+                prev.amount, prev.bare = money[0], None
+                if seg_cue:
+                    prev.entry_type = seg_cue
+            continue
+
+        lines.extend(seg_lines)
+        if not seg_lines and qtys and not money and lines and lines[-1].item_id is not None:
+            lines[-1].quantity, lines[-1].bare = qtys[0], None  # "5 kilo kar do"
+        elif money:
+            lines.append(_Line(seg_cue or default_money, amount=money[0]))
+
+    final = _finalize(lines, items_by_id, default_money)
+    intent = _classify(tokens, final, any_numeric)
+    customer_ids = _match_customers(tokens, house_hits, tag_hits, customers)
+    new_name = None if customer_ids else _name_candidate(tokens, alias_map)
+    return ParseResult(intent, confidence, final, customer_ids, new_name)
+
+
+def _finalize(lines: list[_Line], items_by_id: dict[int, dict], default_money: str) -> list[dict]:
+    out: list[dict] = []
+    for line in lines:
+        if line.item_id is not None:
+            item = items_by_id[line.item_id]
+            quantity, amount = line.quantity, line.amount
+            if quantity is None and line.bare is not None:
+                if item.get("unit_price_paise"):
+                    quantity = line.bare
+                elif amount is None:
+                    amount = line.bare
+            quantity_milli = to_milli(quantity) if quantity is not None else None
+            amount_paise = to_paise(amount) if amount is not None else None
+            if quantity_milli is not None and not 0 < quantity_milli <= limits.MAX_QUANTITY_MILLI:
+                continue
+            if amount_paise is not None and not 0 < amount_paise <= limits.MAX_AMOUNT_PAISE:
+                continue
+            out.append({"entry_type": "credit_sale", "item_id": line.item_id,
+                        "quantity_milli": quantity_milli, "amount_paise": amount_paise})
+        else:
+            amount = line.amount if line.amount is not None else line.bare
+            if amount is None:
+                continue
+            amount_paise = to_paise(amount)
+            if not 0 < amount_paise <= limits.MAX_AMOUNT_PAISE:
+                continue
+            out.append({"entry_type": line.entry_type or default_money, "item_id": None,
+                        "quantity_milli": None, "amount_paise": amount_paise})
+    return out
+
+
+def _classify(tokens: list[str], lines: list[dict], any_numeric: bool) -> str:
+    present = set(tokens)
+    if present & _UNDO and not lines:
+        return "undo"
+    if not any_numeric and (present & _CANCEL or (present and present <= _CANCEL_ALONE)):
+        return "cancel"
+    if not any_numeric and present & _CONFIRM and present <= (_CONFIRM | _CONFIRM_FILLER):
+        return "confirm"
+    if present & _REMINDER:
+        return "send_reminder"
+    if lines:
+        types = {line["entry_type"] for line in lines}
+        if types == {"credit_sale"}:
+            return "credit_sale"
+        if types == {"payment_received"}:
+            return "payment_received"
+        return "mixed_entry"
+    if present & _BALANCE and not present & _SUMMARY:
+        return "balance_query"
+    if present & (_SUMMARY | _BALANCE):
+        return "summary_query"
+    return "unknown"
+
+
+# ---------------------------------------------------------------- audio helpers
+
+def audio_duration_seconds(audio: bytes, declared_ms: int | None) -> float | None:
+    """Exact duration for WAV; otherwise trust the client's declared duration."""
+    if len(audio) >= 12 and audio[:4] == b"RIFF" and audio[8:12] == b"WAVE":
+        offset, byte_rate, data_size = 12, None, None
+        while offset + 8 <= len(audio):
+            chunk_id, size = audio[offset:offset + 4], struct.unpack("<I", audio[offset + 4:offset + 8])[0]
+            if chunk_id == b"fmt " and offset + 16 <= len(audio):
+                byte_rate = struct.unpack("<I", audio[offset + 16:offset + 20])[0]
+            elif chunk_id == b"data":
+                data_size = min(size, len(audio) - offset - 8)
+                break
+            offset += 8 + size + (size % 2)
+        if byte_rate and data_size is not None:
+            return data_size / byte_rate
+    return declared_ms / 1000 if declared_ms is not None else None
+
+
+# ---------------------------------------------------------------- upstream hooks
+
+_SARVAM_BASE = "https://api.sarvam.ai"
+_OPENAI_CHAT = "https://api.openai.com/v1/chat/completions"
+_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bolpe-upstream")
+_LLM_SYSTEM_PROMPT = (
+    "Rewrite the shopkeeper's spoken khata command (Hindi, Hinglish or Tamil) as ONE short romanized "
+    "Hinglish command, e.g. 'Ramesh Gupta ko 2 kilo cheeni udhaar, 300 rupaye jama'. Use 'udhaar' for "
+    "credit and 'jama' for payment received. Keep every name, item, quantity and amount exactly as spoken. "
+    "Never add or guess numbers, items or names. Reply with only the command."
 )
-_OUT_WORDS = (
-    "paid", "gave", "spent", "bought", "expense", "diya", "diye", "kharcha",
-    "kharida", "bheja", "kuduthen", "செலவு",
-)
-_CORRECTION_WORDS = ("actually", "correction", "i mean", "nahi", "nahin", "illa", "matlab")
 
 
-def parse_transaction(transcript: str) -> dict[str, object]:
-    cleaned = " ".join(transcript.strip().split())
-    lowered = cleaned.casefold()
-    amounts = list(_AMOUNT_PATTERN.finditer(cleaned))
-    correction = any(marker in lowered for marker in _CORRECTION_WORDS)
-    selected = amounts[-1] if correction and amounts else (amounts[0] if amounts else None)
+def live_voice_enabled() -> bool:
+    return not config.MOCK_MODE and bool(config.SARVAM_API_KEY)
 
-    amount_paise: int | None = None
-    if selected:
-        numeric = selected.group(1).replace(",", "")
-        try:
-            amount_paise = int(Decimal(numeric) * 100)
-        except InvalidOperation:
-            amount_paise = None
 
-    is_income = any(word in lowered for word in _IN_WORDS)
-    is_expense = any(word in lowered for word in _OUT_WORDS)
-    direction = "in" if is_income and not is_expense else "out" if is_expense and not is_income else None
-    needs_clarification = amount_paise is None or direction is None
+def llm_available() -> bool:
+    if config.MOCK_MODE:
+        return False
+    if config.LLM_PROVIDER.lower() == "openai":
+        return bool(config.OPENAI_API_KEY)
+    return bool(config.SARVAM_API_KEY)
 
-    remove_count = len(amounts) if correction else (1 if amounts else 0)
-    description = _AMOUNT_PATTERN.sub("", cleaned, count=remove_count)
-    description = re.sub(r"\s+", " ", description).strip(" ,.-")
-    if not description:
-        description = "Voice khata entry"
 
-    return {
-        "transcript": cleaned,
-        "direction": direction,
-        "amount_paise": amount_paise,
-        "description": description[:240],
-        "needs_clarification": needs_clarification,
-        "confirmation_prompt": "Confirm karein?",
-    }
+def _with_deadline(fn, *args):
+    """Run an upstream call with a hard wall-clock cap; None on timeout or error."""
+    future = _EXECUTOR.submit(fn, *args)
+    try:
+        return future.result(timeout=limits.UPSTREAM_TIMEOUT_SECONDS)
+    except FutureTimeout:
+        metrics.incr("upstream_timeouts")
+        log.warning("upstream call timed out (%s)", getattr(fn, "__name__", "call"))
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError):
+        metrics.incr("upstream_errors")
+        log.warning("upstream call failed (%s)", getattr(fn, "__name__", "call"))
+    return None
+
+
+def _client() -> httpx.Client:
+    return httpx.Client(timeout=limits.UPSTREAM_TIMEOUT_SECONDS)
+
+
+def _sarvam_stt(audio: bytes, filename: str, content_type: str, language: str) -> tuple[str, float] | None:
+    with _client() as client:
+        response = client.post(
+            f"{_SARVAM_BASE}/speech-to-text",
+            headers={"api-subscription-key": config.SARVAM_API_KEY},
+            data={"model": config.SARVAM_STT_MODEL, "language_code": language},
+            files={"file": (filename, audio, content_type)},
+        )
+        response.raise_for_status()
+        transcript = response.json().get("transcript")
+    if not isinstance(transcript, str) or not transcript.strip():
+        return None
+    return transcript.strip()[:500], 0.9  # Sarvam STT returns no per-utterance confidence
+
+
+def _chat(text: str) -> str | None:
+    if config.LLM_PROVIDER.lower() == "openai":
+        url, headers = _OPENAI_CHAT, {"Authorization": f"Bearer {config.OPENAI_API_KEY}"}
+    else:
+        url, headers = f"{_SARVAM_BASE}/v1/chat/completions", {"api-subscription-key": config.SARVAM_API_KEY}
+    with _client() as client:
+        response = client.post(url, headers=headers, json={
+            "model": config.LLM_MODEL,
+            "temperature": 0,
+            "max_tokens": 120,
+            "messages": [{"role": "system", "content": _LLM_SYSTEM_PROMPT}, {"role": "user", "content": text}],
+        })
+        response.raise_for_status()
+        content = response.json()["choices"][0]["message"]["content"]
+    content = re.sub(r"<think>.*?</think>", "", content or "", flags=re.S).strip()
+    return content[:300] or None
+
+
+def _sarvam_tts(text: str, language: str) -> str | None:
+    with _client() as client:
+        response = client.post(
+            f"{_SARVAM_BASE}/text-to-speech",
+            headers={"api-subscription-key": config.SARVAM_API_KEY},
+            json={"text": text, "target_language_code": language, "model": config.SARVAM_TTS_MODEL},
+        )
+        response.raise_for_status()
+        audios = response.json().get("audios")
+    return audios[0] if isinstance(audios, list) and audios and isinstance(audios[0], str) else None
+
+
+def transcribe(audio: bytes, filename: str, content_type: str, language: str) -> tuple[str, float] | None:
+    if not live_voice_enabled():
+        return None
+    metrics.incr("upstream_stt_calls")
+    return _with_deadline(_sarvam_stt, audio, filename or "voice.webm", content_type or "audio/webm", language)
+
+
+def llm_normalize(text: str) -> str | None:
+    if not llm_available():
+        return None
+    metrics.incr("upstream_llm_calls")
+    return _with_deadline(_chat, text)
+
+
+def synthesize(text: str, language: str) -> str | None:
+    if not live_voice_enabled():
+        return None
+    metrics.incr("upstream_tts_calls")
+    return _with_deadline(_sarvam_tts, text, language)

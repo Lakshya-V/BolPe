@@ -6,8 +6,12 @@ services:
     environment:
       MOCK_MODE: ${MOCK_MODE:-true}
       SARVAM_API_KEY: ${SARVAM_API_KEY:-}
-      APP_SECRET: ${APP_SECRET:-}
-      DB_PATH: /app/data/bolpe.db
+      SARVAM_STT_MODEL: ${SARVAM_STT_MODEL:-saarika:v2.5}
+      SARVAM_TTS_MODEL: ${SARVAM_TTS_MODEL:-bulbul:v3}
+      LLM_PROVIDER: ${LLM_PROVIDER:-sarvam}
+      LLM_MODEL: ${LLM_MODEL:-sarvam-105b}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      DATABASE_PATH: /app/data/bolpe.db
     volumes:
       - bolpe-data:/app/data
     restart: unless-stopped
