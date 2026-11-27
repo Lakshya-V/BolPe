@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import struct
@@ -21,7 +22,8 @@ from decimal import Decimal, InvalidOperation
 
 import httpx
 
-from app import config, limits, metrics
+from app import config, limits
+from app import metrics as metrics_module
 from app.money import to_milli, to_paise
 
 log = logging.getLogger("bolpe.voice")
@@ -135,7 +137,19 @@ _CONFIRM_FILLER = {"ji", "hai", "karo", "kar", "do", "kardo", "bilkul", "save", 
 _REMINDER = {"reminder", "remind", "yaad", "whatsapp", "message", "msg"}
 _BALANCE = {"baaki", "baki", "balance", "hisaab", "hisab", "bakaya", "kitna", "kitne", "kitni"}
 _SUMMARY = {"aaj", "bikri", "sale", "sales", "summary", "kul", "total", "hafte", "hafta", "mahine",
-            "kamai", "margin", "sabse", "dhanda"}
+            "kamai", "margin", "sabse", "dhanda", "restock", "stock", "suggestion", "sujhav", "salah",
+            "bikta", "bikti", "bikte", "bika", "item", "pichle", "pichhle", "week", "month", "mahina",
+            "munafa", "profit", "overdue", "today"}
+# Business Q&A focus words
+_PERIOD_WEEK = {"hafte", "hafta", "week", "saptah"}
+_PERIOD_MONTH = {"mahine", "mahina", "month"}
+_TOPIC_WORDS = {
+    "sales": {"bikri", "sale", "sales", "kamai", "dhanda", "hisaab", "hisab", "summary"},
+    "margin": {"margin", "munafa", "profit"},
+    "top_item": {"sabse", "bikta", "bikti", "bikte", "bika", "item"},
+    "restock": {"restock", "stock", "suggestion", "sujhav", "salah", "mangana", "mangaun"},
+    "outstanding": {"kul", "total", "baaki", "baki", "bakaya", "overdue", "udhaar", "udhar", "hisaab", "hisab"},
+}
 _TAG_SUFFIX = {"wale", "wala", "waale", "waala", "wali"}
 _FILLERS = {"ko", "ke", "ka", "ki", "ne", "se", "ji", "khate", "khata", "khaate", "khaata", "mein", "me",
             "main", "bhai", "bhaiya", "saab", "sahab", "didi", "aunty", "uncle", "abhi", "kar", "karo",
@@ -175,6 +189,7 @@ class ParseResult:
     lines: list[dict] = field(default_factory=list)
     customer_ids: list[int] = field(default_factory=list)
     new_customer_name: str | None = None
+    focus: dict | None = None  # summary_query: {"period": ..., "topics": [...]}
 
 
 # ---------------------------------------------------------------- normalisation
@@ -527,7 +542,23 @@ def parse_utterance(text: str, customers: list[dict], items: list[dict], confide
     intent = _classify(tokens, final, any_numeric)
     customer_ids = _match_customers(tokens, house_hits, tag_hits, customers)
     new_name = None if customer_ids else _name_candidate(tokens, alias_map)
-    return ParseResult(intent, confidence, final, customer_ids, new_name)
+    focus = summary_focus(tokens) if intent == "summary_query" else None
+    return ParseResult(intent, confidence, final, customer_ids, new_name, focus)
+
+
+def summary_focus(tokens: list[str]) -> dict:
+    """Which period and topics a business question asks about."""
+    present = set(tokens)
+    if present & _PERIOD_WEEK:
+        period = "last_7_days"
+    elif present & _PERIOD_MONTH:
+        period = "last_30_days"
+    else:
+        period = "today"
+    topics = [topic for topic, words in _TOPIC_WORDS.items() if present & words]
+    if not topics or topics == ["outstanding"] and present & {"aaj", "today"}:
+        topics = ["sales", "outstanding"]
+    return {"period": period, "topics": topics}
 
 
 def _finalize(lines: list[_Line], items_by_id: dict[int, dict], default_money: str) -> list[dict]:
@@ -585,6 +616,123 @@ def _classify(tokens: list[str], lines: list[dict], any_numeric: bool) -> str:
     return "unknown"
 
 
+# ---------------------------------------------------------------- business Q&A phrasing
+
+_PERIOD_LABEL = {"today": "Aaj", "last_7_days": "Pichhle 7 din mein", "last_30_days": "Pichhle 30 din mein"}
+_NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_SUMMARY_SYSTEM_PROMPT = (
+    "You are the voice of a kirana shop's khata app. Turn the JSON metrics into a short spoken answer "
+    "(at most 3 sentences) in simple romanized Hinglish for the shopkeeper, covering only the requested "
+    "topics and ending with the given tip. STRICT RULES: copy every rupee amount and quantity exactly as "
+    "written in the JSON (keep the ₹ sign and commas); never calculate, round, convert, total or estimate "
+    "anything; never add a number, percentage, date, item, customer or suggestion that is not in the JSON; "
+    "if a value is missing, leave that topic out. Always call profit 'Margin on Sales', never cash profit. "
+    'Reply with JSON only: {"answer": "<spoken answer>"}'
+)
+
+
+def summary_facts(metrics: dict, focus: dict) -> dict:
+    """Pre-formatted, display-ready facts. The only data the LLM ever sees."""
+    from app.money import UNIT_LABEL, format_qty, format_rupees
+
+    topics = focus["topics"]
+    facts: dict = {"period": _PERIOD_LABEL[focus["period"]], "topics": topics}
+    if "sales" in topics:
+        facts["udhaar_likha"] = format_rupees(metrics["credit_sales_paise"])
+        facts["jama_hua"] = format_rupees(metrics["payments_paise"])
+    if "margin" in topics:
+        facts["margin_on_sales"] = format_rupees(metrics["margin_paise"])
+        facts["costed_sales"] = format_rupees(metrics["costed_sales_paise"])
+    if "top_item" in topics and metrics["top_items"]:
+        top = metrics["top_items"][0]
+        facts["top_item_so_far"] = {
+            "name": top["name"],
+            "quantity": f"{format_qty(top['quantity_milli'])} {UNIT_LABEL[top['unit']]}",
+            "sales": format_rupees(top["sales_paise"]),
+        }
+    if "outstanding" in topics:
+        facts["kul_baaki"] = format_rupees(metrics["total_outstanding_paise"])
+        facts["customers_with_dues"] = metrics["customers_with_dues"]
+    facts["tip"] = _tip(metrics, topics)
+    return facts
+
+
+def _tip(metrics: dict, topics: list[str]) -> str | None:
+    """One tip grounded in item_stats (restock) or aged balances (overdue)."""
+    from app.money import UNIT_LABEL, format_qty, format_rupees
+
+    restock = None
+    if metrics["top_items"]:
+        top = max(metrics["top_items"], key=lambda i: i["quantity_milli"])
+        restock = (f"{top['name']} sabse zyada bik raha hai ({format_qty(top['quantity_milli'])} "
+                   f"{UNIT_LABEL[top['unit']]} ab tak) — iska stock check kar lijiye.")
+    overdue = None
+    if metrics["top_overdue"]:
+        c = metrics["top_overdue"]
+        if c["overdue_30_plus_paise"] > 0:
+            overdue = f"{c['name']} ka {format_rupees(c['overdue_30_plus_paise'])} 30 din se purana hai — reminder bhejiye."
+        else:
+            overdue = f"{c['name']} ka {format_rupees(c['overdue_paise'])} ek hafte se purana hai — reminder bhejiye."
+    if "restock" in topics or "top_item" not in topics and not overdue:
+        return restock or overdue
+    return overdue or restock
+
+
+def template_summary(facts: dict) -> str:
+    """Deterministic Hinglish answer built only from `facts`."""
+    parts = []
+    period = facts["period"]
+    if "udhaar_likha" in facts:
+        parts.append(f"{period} {facts['udhaar_likha']} ka udhaar likha gaya aur {facts['jama_hua']} jama hue.")
+    if "margin_on_sales" in facts:
+        if facts["costed_sales"] == "₹0":
+            parts.append(f"{period} cost price wale items ki bikri nahi hui, isliye Margin on Sales nahi bana.")
+        else:
+            parts.append(f"{period} Margin on Sales {facts['margin_on_sales']} rahi, {facts['costed_sales']} ki bikri par.")
+    if "top_item_so_far" in facts:
+        top = facts["top_item_so_far"]
+        parts.append(f"Ab tak sabse zyada {top['name']} bika — {top['quantity']}, {top['sales']}.")
+    elif "top_item" in facts["topics"]:
+        parts.append("Abhi item-wise bikri ka data nahi hai.")
+    if "kul_baaki" in facts:
+        parts.append(f"Kul baaki {facts['kul_baaki']} hai, {facts['customers_with_dues']} customers par.")
+    if facts.get("tip"):
+        parts.append(f"Salah: {facts['tip']}")
+    return " ".join(parts)
+
+
+def _allowed_numbers(value) -> set[str]:
+    if isinstance(value, dict):
+        return set().union(*(_allowed_numbers(v) for v in value.values())) if value else set()
+    if isinstance(value, list):
+        return set().union(*(_allowed_numbers(v) for v in value)) if value else set()
+    return {m.replace(",", "") for m in _NUMBER_RE.findall(str(value))}
+
+
+def is_grounded(answer: str, facts: dict) -> bool:
+    """True when every number in `answer` appears verbatim in `facts`."""
+    spoken = {m.replace(",", "") for m in _NUMBER_RE.findall(answer.translate(_NATIVE_DIGITS))}
+    return spoken <= _allowed_numbers(facts)
+
+
+def phrase_summary(metrics: dict, focus: dict) -> tuple[str, str]:
+    """Return (answer, source). Live LLM phrasing only if grounded; otherwise the template."""
+    facts = summary_facts(metrics, focus)
+    fallback = template_summary(facts)
+    if not llm_available():
+        return fallback, "template"
+    metrics_module.incr("upstream_llm_calls")
+    answer = _with_deadline(_chat_json, _SUMMARY_SYSTEM_PROMPT,
+                            json.dumps(facts, ensure_ascii=False), "answer", 600)
+    if not answer:
+        return fallback, "template"
+    if len(answer) > 400 or not is_grounded(answer, facts):
+        metrics_module.incr("llm_summary_rejected")
+        log.warning("LLM summary rejected: ungrounded or too long; using template")
+        return fallback, "template"
+    return answer, "llm"
+
+
 # ---------------------------------------------------------------- audio helpers
 
 def audio_duration_seconds(audio: bytes, declared_ms: int | None) -> float | None:
@@ -605,15 +753,20 @@ def audio_duration_seconds(audio: bytes, declared_ms: int | None) -> float | Non
 
 
 # ---------------------------------------------------------------- upstream hooks
+# Request shapes follow docs.sarvam.ai (read 2026-11-27):
+#   STT  POST /speech-to-text        multipart: file, model, language_code  -> {"transcript": ...}
+#   TTS  POST /text-to-speech        JSON: text, language_code, model       -> {"audios": [base64 wav]}
+#   Chat POST /v1/chat/completions   JSON: model, messages, response_format -> choices[0].message.content
+# All use the `api-subscription-key` header. Keys and transcripts are never logged.
 
 _SARVAM_BASE = "https://api.sarvam.ai"
 _OPENAI_CHAT = "https://api.openai.com/v1/chat/completions"
 _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bolpe-upstream")
-_LLM_SYSTEM_PROMPT = (
+_NORMALIZE_SYSTEM_PROMPT = (
     "Rewrite the shopkeeper's spoken khata command (Hindi, Hinglish or Tamil) as ONE short romanized "
     "Hinglish command, e.g. 'Ramesh Gupta ko 2 kilo cheeni udhaar, 300 rupaye jama'. Use 'udhaar' for "
     "credit and 'jama' for payment received. Keep every name, item, quantity and amount exactly as spoken. "
-    "Never add or guess numbers, items or names. Reply with only the command."
+    'Never add or guess numbers, items or names. Reply with JSON only: {"command": "<command>"}'
 )
 
 
@@ -632,14 +785,18 @@ def llm_available() -> bool:
 def _with_deadline(fn, *args):
     """Run an upstream call with a hard wall-clock cap; None on timeout or error."""
     future = _EXECUTOR.submit(fn, *args)
+    name = getattr(fn, "__name__", "call")
     try:
         return future.result(timeout=limits.UPSTREAM_TIMEOUT_SECONDS)
     except FutureTimeout:
-        metrics.incr("upstream_timeouts")
-        log.warning("upstream call timed out (%s)", getattr(fn, "__name__", "call"))
-    except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError):
-        metrics.incr("upstream_errors")
-        log.warning("upstream call failed (%s)", getattr(fn, "__name__", "call"))
+        metrics_module.incr("upstream_timeouts")
+        log.warning("upstream call timed out (%s)", name)
+    except httpx.HTTPStatusError as error:
+        metrics_module.incr("upstream_errors")
+        log.warning("upstream call failed (%s): HTTP %s", name, error.response.status_code)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+        metrics_module.incr("upstream_errors")
+        log.warning("upstream call failed (%s): %s", name, type(error).__name__)
     return None
 
 
@@ -662,22 +819,30 @@ def _sarvam_stt(audio: bytes, filename: str, content_type: str, language: str) -
     return transcript.strip()[:500], 0.9  # Sarvam STT returns no per-utterance confidence
 
 
-def _chat(text: str) -> str | None:
+def _chat_json(system_prompt: str, user_content: str, key: str, max_tokens: int) -> str | None:
+    """One chat completion in JSON mode; returns the string at `key`, or None."""
+    payload = {
+        "model": config.LLM_MODEL,
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "response_format": {"type": "json_object"},
+        "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}],
+    }
     if config.LLM_PROVIDER.lower() == "openai":
         url, headers = _OPENAI_CHAT, {"Authorization": f"Bearer {config.OPENAI_API_KEY}"}
     else:
         url, headers = f"{_SARVAM_BASE}/v1/chat/completions", {"api-subscription-key": config.SARVAM_API_KEY}
+        # sarvam-105b reasons by default and reasoning tokens count against max_tokens;
+        # a phrasing task needs none, and leaving it on can return empty content.
+        payload["reasoning_effort"] = None
     with _client() as client:
-        response = client.post(url, headers=headers, json={
-            "model": config.LLM_MODEL,
-            "temperature": 0,
-            "max_tokens": 120,
-            "messages": [{"role": "system", "content": _LLM_SYSTEM_PROMPT}, {"role": "user", "content": text}],
-        })
+        response = client.post(url, headers=headers, json=payload)
         response.raise_for_status()
-        content = response.json()["choices"][0]["message"]["content"]
-    content = re.sub(r"<think>.*?</think>", "", content or "", flags=re.S).strip()
-    return content[:300] or None
+        content = response.json()["choices"][0]["message"].get("content") or ""
+    content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
+    content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content)
+    value = json.loads(content).get(key) if content else None
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 def _sarvam_tts(text: str, language: str) -> str | None:
@@ -685,7 +850,7 @@ def _sarvam_tts(text: str, language: str) -> str | None:
         response = client.post(
             f"{_SARVAM_BASE}/text-to-speech",
             headers={"api-subscription-key": config.SARVAM_API_KEY},
-            json={"text": text, "target_language_code": language, "model": config.SARVAM_TTS_MODEL},
+            json={"text": text[:2500], "language_code": language, "model": config.SARVAM_TTS_MODEL},
         )
         response.raise_for_status()
         audios = response.json().get("audios")
@@ -695,19 +860,20 @@ def _sarvam_tts(text: str, language: str) -> str | None:
 def transcribe(audio: bytes, filename: str, content_type: str, language: str) -> tuple[str, float] | None:
     if not live_voice_enabled():
         return None
-    metrics.incr("upstream_stt_calls")
+    metrics_module.incr("upstream_stt_calls")
     return _with_deadline(_sarvam_stt, audio, filename or "voice.webm", content_type or "audio/webm", language)
 
 
 def llm_normalize(text: str) -> str | None:
     if not llm_available():
         return None
-    metrics.incr("upstream_llm_calls")
-    return _with_deadline(_chat, text)
+    metrics_module.incr("upstream_llm_calls")
+    command = _with_deadline(_chat_json, _NORMALIZE_SYSTEM_PROMPT, text, "command", 300)
+    return command[:300] if command else None
 
 
 def synthesize(text: str, language: str) -> str | None:
     if not live_voice_enabled():
         return None
-    metrics.incr("upstream_tts_calls")
+    metrics_module.incr("upstream_tts_calls")
     return _with_deadline(_sarvam_tts, text, language)

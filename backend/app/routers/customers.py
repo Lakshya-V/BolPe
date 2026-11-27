@@ -118,6 +118,7 @@ def anonymize_customer(
             warning = f"{customer['name']} ka balance {format_rupees(customer['balance_paise'])} hai."
             if not confirm:
                 raise HTTPException(status_code=409, detail={"code": "balance_not_zero", "warning": warning})
+        ledger_service.scrub_customer_drafts(conn, shop_id, customer)  # needs the original name/phone
         conn.execute(
             """UPDATE customers SET name = 'Deleted Customer', phone = NULL, house = NULL, tag = NULL,
                       is_doorstep = 0, is_deleted = 1, updated_at = ?

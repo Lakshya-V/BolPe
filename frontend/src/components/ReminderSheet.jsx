@@ -1,0 +1,47 @@
+import { useEffect, useState } from "react";
+import { api, errorText } from "../api.js";
+import Icon from "./Icon.jsx";
+import Sheet from "./Sheet.jsx";
+
+/** WhatsApp reminder preview + "Mark Sent". Shared by the Customers tab and the voice flow. */
+export default function ReminderSheet({ customer, notify, onClose, onSent }) {
+  const [data, setData] = useState(null);
+  useEffect(() => {
+    api(`/api/customers/${customer.id}/reminder`).then(setData).catch((e) => {
+      notify(errorText(e), "warn");
+      onClose();
+    });
+    // Fetch once per customer; callbacks are stable enough for a one-shot.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [customer.id]);
+
+  async function markSent() {
+    try {
+      await api(`/api/customers/${customer.id}/reminder/sent`, { method: "POST" });
+      notify(`${customer.name}: reminder sent mark kiya`);
+      onSent();
+    } catch (e) {
+      notify(errorText(e), "error");
+    }
+  }
+
+  return (
+    <Sheet title="WhatsApp reminder" onClose={onClose}>
+      {!data ? <p className="muted">Bana rahe hain…</p> : (
+        <>
+          <div className="wa-preview">
+            <small>To +{customer.phone}</small>
+            <p>{data.message}</p>
+          </div>
+          <code className="wa-link">{data.wa_link.split("?")[0]}</code>
+          <div className="actions">
+            <a className="btn whatsapp" href={data.wa_link} target="_blank" rel="noopener noreferrer">
+              <Icon name="whatsapp" size={18} /> WhatsApp kholein
+            </a>
+            <button type="button" className="btn primary" onClick={markSent}>Mark Sent</button>
+          </div>
+        </>
+      )}
+    </Sheet>
+  );
+}

@@ -99,7 +99,7 @@ Everything is optional. To change a setting, copy `.env.example` to `.env`. Neve
 | --- | --- | --- |
 | `MOCK_MODE` | `true` | Built-in demo voice mode |
 | `SARVAM_API_KEY` | blank | Needed for live Sarvam voice (with `MOCK_MODE=false`) |
-| `SARVAM_STT_MODEL` | `saarika:v2.5` | Speech-to-text model |
+| `SARVAM_STT_MODEL` | `saaras:v3` | Speech-to-text model |
 | `SARVAM_TTS_MODEL` | `bulbul:v3` | Text-to-speech model |
 | `LLM_PROVIDER` | `sarvam` | `sarvam` or `openai` |
 | `LLM_MODEL` | `sarvam-105b` | LLM model ID |

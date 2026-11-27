@@ -12,6 +12,8 @@ from app import ledger_store, limits, metrics, timeutil, voice_pipeline
 from app.database import write_tx
 from app.money import UNIT_LABEL, format_qty, format_rupees, line_amount
 
+RATE_CHANGED_DETAIL = "Item rate changed — please preview and confirm again"
+SCRUBBED = "[deleted]"
 UNKNOWN_PROMPT = "Samajh nahi aaya. Aise boliye: 'Ramesh ko 2 kilo cheeni likh do'"
 WHO_PROMPT = "Kis customer ka khata hai? Naam ke saath dobara boliye"
 
@@ -90,16 +92,10 @@ def handle_utterance(conn: sqlite3.Connection, shop_id: int, text: str, confiden
             "customer_phone": None,
             "amount_overrides": {},
         }
-        key = uuid.uuid4().hex
-        now_iso = timeutil.to_iso(timeutil.now_utc())
-        with write_tx(conn):
-            conn.execute(
-                """INSERT INTO pending_entries (shop_id, idempotency_key, draft_json, status, created_at, updated_at)
-                   VALUES (?, ?, ?, 'pending', ?, ?)""",
-                (shop_id, key, json.dumps(draft), now_iso, now_iso),
-            )
-        result = resolve_draft(conn, shop_id, draft, parsed.confidence)
-        result["idempotency_key"] = key
+        with write_tx(conn):  # rates are read and snapshotted atomically
+            result = resolve_draft(conn, shop_id, draft, parsed.confidence)
+            _snapshot_preview(draft, result)
+            result["idempotency_key"] = _insert_pending(conn, shop_id, draft)
         return result
 
     if intent in ("balance_query", "send_reminder"):
@@ -107,6 +103,12 @@ def handle_utterance(conn: sqlite3.Connection, shop_id: int, text: str, confiden
         if len(matches) > 1:
             response.update(status="disambiguate", options=[_option(c) for c in matches],
                             prompt=" ya ".join(customer_label(c) for c in matches) + "?")
+            if intent == "send_reminder":
+                # Keep the intent server-side so /api/voice/resolve returns the reminder.
+                draft = {"intent": intent, "lines": [], "candidate_ids": [c["id"] for c in matches],
+                         "customer_id": None}
+                with write_tx(conn):
+                    response["idempotency_key"] = _insert_pending(conn, shop_id, draft)
             return response
         if not matches:
             name = parsed.new_customer_name
@@ -114,18 +116,16 @@ def handle_utterance(conn: sqlite3.Connection, shop_id: int, text: str, confiden
             response["prompt"] = response["answer"]
             return response
         customer = matches[0]
-        response["customer"] = customer_view(customer)
-        if intent == "balance_query":
-            response.update(status="answer", answer=balance_sentence(customer))
-        else:
-            reminder = build_reminder(conn, shop_id, customer)
-            response.update(status="answer", reminder=reminder, answer=reminder["message"] if reminder["wa_link"]
-                            else reminder["error"])
-        response["prompt"] = response["answer"]
+        if intent == "send_reminder":
+            return _reminder_answer(conn, shop_id, customer, response)
+        answer = balance_sentence(customer)
+        response.update(status="answer", customer=customer_view(customer), answer=answer, prompt=answer)
         return response
 
     if intent == "summary_query":
-        answer = summary_sentence(conn, shop_id)
+        focus = parsed.focus or {"period": "today", "topics": ["sales", "outstanding"]}
+        answer, source = voice_pipeline.phrase_summary(summary_metrics(conn, shop_id, focus["period"]), focus)
+        metrics.incr(f"summary_answer_{source}")
         response.update(status="answer", answer=answer, prompt=answer)
         return response
 
@@ -173,6 +173,43 @@ def _option(customer: dict) -> dict:
     return {"id": customer["id"], "label": customer_label(customer), "balance_paise": customer["balance_paise"]}
 
 
+def _reminder_answer(conn: sqlite3.Connection, shop_id: int, customer: dict, response: dict) -> dict:
+    reminder = build_reminder(conn, shop_id, customer)
+    answer = reminder["message"] if reminder["wa_link"] else reminder["error"]
+    response.update(status="answer", customer=customer_view(customer), reminder=reminder,
+                    answer=answer, prompt=answer)
+    return response
+
+
+def _insert_pending(conn: sqlite3.Connection, shop_id: int, draft: dict) -> str:
+    key = uuid.uuid4().hex
+    now_iso = timeutil.to_iso(timeutil.now_utc())
+    conn.execute(
+        """INSERT INTO pending_entries (shop_id, idempotency_key, draft_json, status, created_at, updated_at)
+           VALUES (?, ?, ?, 'pending', ?, ?)""",
+        (shop_id, key, json.dumps(draft), now_iso, now_iso),
+    )
+    return key
+
+
+def _snapshot_preview(draft: dict, resolved: dict) -> None:
+    """Remember exactly what the shopkeeper was shown; cleared while the draft is not `ready`."""
+    draft["preview"] = None
+    if resolved["status"] == "ready":
+        draft["preview"] = [
+            {"item_id": line["item_id"], "amount_paise": line["amount_paise"], "rate_paise": line["rate_paise"]}
+            for line in resolved["lines"]
+        ]
+
+
+def _rates_changed(conn: sqlite3.Connection, shop_id: int, preview: list[dict]) -> bool:
+    """True if a rate that produced a previewed amount has since been edited or removed."""
+    rates = {r["id"]: r["unit_price_paise"] for r in conn.execute(
+        "SELECT id, unit_price_paise FROM items WHERE shop_id = ?", (shop_id,))}
+    return any(line["rate_paise"] is not None and rates.get(line["item_id"]) != line["rate_paise"]
+               for line in preview)
+
+
 # ---------------------------------------------------------------- draft resolution
 
 def resolve_draft(conn: sqlite3.Connection, shop_id: int, draft: dict, confidence: float = 1.0) -> dict:
@@ -188,9 +225,11 @@ def resolve_draft(conn: sqlite3.Connection, shop_id: int, draft: dict, confidenc
             item = items_by_id[line["item_id"]]
             quantity = line["quantity_milli"]
             amount = override or line["amount_paise"]
+            rate_used = None  # set only when the amount is derived from the saved rate
             if amount is None and item["unit_price_paise"] is not None:
                 quantity = quantity or 1000
-                amount = line_amount(item["unit_price_paise"], quantity)
+                rate_used = item["unit_price_paise"]
+                amount = line_amount(rate_used, quantity)
             cost = (line_amount(item["cost_price_paise"], quantity)
                     if item["cost_price_paise"] is not None and quantity else None)
             if amount is None:
@@ -199,7 +238,7 @@ def resolve_draft(conn: sqlite3.Connection, shop_id: int, draft: dict, confidenc
             lines.append({
                 "index": index, "entry_type": "credit_sale", "item_id": item["id"], "item_name": item["name"],
                 "quantity_milli": quantity, "unit": item["unit"], "amount_paise": amount,
-                "estimated_cost_paise": cost, "needs_amount": amount is None,
+                "estimated_cost_paise": cost, "needs_amount": amount is None, "rate_paise": rate_used,
                 "description": f"{qty_text}{item['name']}",
             })
         else:
@@ -207,7 +246,7 @@ def resolve_draft(conn: sqlite3.Connection, shop_id: int, draft: dict, confidenc
             lines.append({
                 "index": index, "entry_type": line["entry_type"], "item_id": None, "item_name": None,
                 "quantity_milli": None, "unit": None, "amount_paise": amount, "estimated_cost_paise": None,
-                "needs_amount": False,
+                "needs_amount": False, "rate_paise": None,
                 "description": "Payment" if line["entry_type"] == "payment_received" else "Saman",
             })
         if amount:
@@ -289,6 +328,15 @@ def apply_resolution(conn: sqlite3.Connection, shop_id: int, key: str, *, custom
             raise HTTPException(status_code=409, detail=f"Entry already {row['status']}")
         _ensure_fresh(row)
         draft = json.loads(row["draft_json"])
+        if draft["intent"] == "send_reminder":
+            if create_customer or amounts or customer_id not in draft["candidate_ids"]:
+                raise HTTPException(status_code=422, detail="Choose one of the listed customers")
+            customer = get_customer(conn, shop_id, customer_id)
+            if customer is None:
+                raise HTTPException(status_code=404, detail="Customer not found")
+            result = _reminder_answer(conn, shop_id, customer, _empty_response("send_reminder", 1.0))
+            result["idempotency_key"] = key
+            return result  # read-only: nothing to commit
         if customer_id is not None:
             if get_customer(conn, shop_id, customer_id) is None:
                 raise HTTPException(status_code=404, detail="Customer not found")
@@ -301,11 +349,12 @@ def apply_resolution(conn: sqlite3.Connection, shop_id: int, key: str, *, custom
             if not 0 <= index < len(draft["lines"]):
                 raise HTTPException(status_code=422, detail=f"Line {index} does not exist")
             draft["amount_overrides"][str(index)] = paise
+        result = resolve_draft(conn, shop_id, draft)
+        _snapshot_preview(draft, result)  # calling /resolve again is how a stale preview is refreshed
         conn.execute(
             "UPDATE pending_entries SET draft_json = ?, updated_at = ? WHERE id = ? AND shop_id = ?",
             (json.dumps(draft), timeutil.to_iso(timeutil.now_utc()), row["id"], shop_id),
         )
-    result = resolve_draft(conn, shop_id, draft)
     result["idempotency_key"] = key
     return result
 
@@ -322,10 +371,19 @@ def commit(conn: sqlite3.Connection, shop_id: int, key: str, acknowledge_advance
             raise HTTPException(status_code=409, detail="Entry was cancelled")
         _ensure_fresh(row)
         draft = json.loads(row["draft_json"])
+        if draft["intent"] not in voice_pipeline.LEDGER_INTENTS:
+            raise HTTPException(status_code=409, detail="This draft is not a ledger entry")
+        preview = draft.get("preview")
+        if preview and _rates_changed(conn, shop_id, preview):
+            raise HTTPException(status_code=409, detail=RATE_CHANGED_DETAIL)
         resolved = resolve_draft(conn, shop_id, draft)
         if resolved["status"] != "ready":
             raise HTTPException(status_code=409, detail={"code": "not_ready", "status": resolved["status"],
                                                          "prompt": resolved["prompt"]})
+        # Never save a rupee amount that differs from the one previewed.
+        shown = [(p["item_id"], p["amount_paise"]) for p in preview or []]
+        if shown != [(line["item_id"], line["amount_paise"]) for line in resolved["lines"]]:
+            raise HTTPException(status_code=409, detail=RATE_CHANGED_DETAIL)
         if resolved["requires_advance_ack"] and not acknowledge_advance:
             raise HTTPException(status_code=409, detail={"code": "advance_confirmation_required",
                                                          "advance_warning": resolved["advance_warning"],
@@ -428,6 +486,42 @@ def _group_result(conn: sqlite3.Connection, shop_id: int, group_id: str, replaye
     }
 
 
+# ---------------------------------------------------------------- privacy
+
+def scrub_customer_drafts(conn: sqlite3.Connection, shop_id: int, customer: dict) -> int:
+    """Remove an anonymized customer's name and phone from saved drafts. Call inside a write tx.
+
+    A draft belongs to the customer if it targets their id, committed their entries, or holds
+    their name or phone as new-customer details. Affected pending drafts are cancelled.
+    """
+    own_groups = {r["group_id"] for r in conn.execute(
+        "SELECT DISTINCT group_id FROM ledger_entries WHERE shop_id = ? AND customer_id = ?",
+        (shop_id, customer["id"]))}
+    name = " ".join(customer["name"].split()).casefold()
+    scrubbed = 0
+    rows = conn.execute(
+        "SELECT id, draft_json, status, group_id FROM pending_entries WHERE shop_id = ?", (shop_id,)
+    ).fetchall()
+    for row in rows:
+        draft = json.loads(row["draft_json"])
+        draft_name = draft.get("new_customer_name")
+        targets = draft.get("customer_id") == customer["id"] or row["group_id"] in own_groups
+        same_name = bool(draft_name) and " ".join(draft_name.split()).casefold() == name
+        same_phone = bool(customer.get("phone")) and draft.get("customer_phone") == customer["phone"]
+        if not (targets or same_name or same_phone):
+            continue
+        for key in ("new_customer_name", "customer_phone"):
+            if draft.get(key):
+                draft[key] = SCRUBBED
+        status = "cancelled" if row["status"] == "pending" else row["status"]
+        conn.execute(
+            "UPDATE pending_entries SET draft_json = ?, status = ?, updated_at = ? WHERE id = ? AND shop_id = ?",
+            (json.dumps(draft), status, timeutil.to_iso(timeutil.now_utc()), row["id"], shop_id),
+        )
+        scrubbed += 1
+    return scrubbed
+
+
 # ---------------------------------------------------------------- answers & reminders
 
 def balance_sentence(customer: dict) -> str:
@@ -439,13 +533,21 @@ def balance_sentence(customer: dict) -> str:
     return f"{customer['name']} ka koi baaki nahi hai."
 
 
-def summary_sentence(conn: sqlite3.Connection, shop_id: int) -> str:
-    """Phase 1 template built only from SQL results. Phase 4 may let the LLM rephrase these numbers."""
+def summary_metrics(conn: sqlite3.Connection, shop_id: int, period: str) -> dict:
+    """Pre-computed numbers for business Q&A, read from daily_summaries, item_stats and aged balances."""
     stats = analytics_summary(conn, shop_id)
-    today = stats["today"]
-    return (f"Aaj {format_rupees(today['credit_sales_paise'])} ka udhaar likha gaya aur "
-            f"{format_rupees(today['payments_paise'])} jama hue. "
-            f"Kul baaki {format_rupees(stats['total_outstanding_paise'])} hai.")
+    window = stats[period]
+    overdue = stats["top_overdue_customers"]
+    return {
+        "credit_sales_paise": window["credit_sales_paise"],
+        "payments_paise": window["payments_paise"],
+        "costed_sales_paise": window["costed_sales_paise"],
+        "margin_paise": window["costed_sales_paise"] - window["estimated_cost_paise"],
+        "total_outstanding_paise": stats["total_outstanding_paise"],
+        "customers_with_dues": stats["customers_with_dues"],
+        "top_items": [{k: i[k] for k in ("name", "unit", "quantity_milli", "sales_paise")} for i in stats["top_items"][:3]],
+        "top_overdue": {k: overdue[0][k] for k in ("name", "overdue_paise", "overdue_30_plus_paise")} if overdue else None,
+    }
 
 
 def build_reminder(conn: sqlite3.Connection, shop_id: int, customer: dict) -> dict:

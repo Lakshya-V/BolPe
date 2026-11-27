@@ -13,7 +13,7 @@ def _as_bool(value: str | None, default: bool) -> bool:
 
 MOCK_MODE = _as_bool(os.getenv("MOCK_MODE"), True)
 SARVAM_API_KEY = os.getenv("SARVAM_API_KEY", "").strip()
-SARVAM_STT_MODEL = os.getenv("SARVAM_STT_MODEL", "saarika:v2.5").strip()
+SARVAM_STT_MODEL = os.getenv("SARVAM_STT_MODEL", "saaras:v3").strip()
 SARVAM_TTS_MODEL = os.getenv("SARVAM_TTS_MODEL", "bulbul:v3").strip()
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "sarvam").strip()
 LLM_MODEL = os.getenv("LLM_MODEL", "sarvam-105b").strip()

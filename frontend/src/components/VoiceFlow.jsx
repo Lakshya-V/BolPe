@@ -3,16 +3,19 @@ import { api, errorText } from "../api.js";
 import { rupees, rupeesToPaise, validMobile } from "../format.js";
 import { listenOnce, recognitionSupported, speak } from "../voice.js";
 import Icon from "./Icon.jsx";
+import ReminderSheet from "./ReminderSheet.jsx";
 import Sheet from "./Sheet.jsx";
 
 const LOW_CONFIDENCE = 0.8;
+// Must match RATE_CHANGED_DETAIL in backend/app/ledger_service.py
+const RATE_CHANGED = "Item rate changed — please preview and confirm again";
 
 /**
  * Unified pop-up state machine for one voice draft:
  * disambiguate / new_customer / needs_amount -> /api/voice/resolve -> ready ("Confirm karein?")
  * -> /api/ledger/commit (idempotency_key). Query answers render as an info sheet.
  */
-export default function VoiceFlow({ flow, live, notify, onResult, onCommitted, onClose }) {
+export default function VoiceFlow({ flow, live, notify, onResult, onCommitted, onReminderSent, onClose }) {
   const { result, transcript } = flow;
   const [busy, setBusy] = useState(false);
   const spoken = useRef(null);
@@ -45,10 +48,23 @@ export default function VoiceFlow({ flow, live, notify, onResult, onCommitted, o
 
   const commit = () =>
     run(async () => {
-      const saved = await api("/api/ledger/commit", {
-        method: "POST",
-        body: { idempotency_key: result.idempotency_key, acknowledge_advance: result.requires_advance_ack },
-      });
+      let saved;
+      try {
+        saved = await api("/api/ledger/commit", {
+          method: "POST",
+          body: { idempotency_key: result.idempotency_key, acknowledge_advance: result.requires_advance_ack },
+        });
+      } catch (error) {
+        if (error.status !== 409 || error.detail !== RATE_CHANGED) throw error;
+        // Nothing was saved. Re-preview at the new rate and ask for confirmation again.
+        const next = await api("/api/voice/resolve", {
+          method: "POST",
+          body: { idempotency_key: result.idempotency_key },
+        });
+        onResult(next);
+        notify("Rate badal gaya — nayi rakam dekhkar dobara confirm karein", "warn");
+        return;
+      }
       onCommitted(saved, result);
     });
 
@@ -71,6 +87,11 @@ export default function VoiceFlow({ flow, live, notify, onResult, onCommitted, o
       else if (reply.intent === "cancel") await cancel();
       else notify(`“${heard.transcript}” — ‘Haan’ ya ‘Nahi’ boliye`, "warn");
     });
+
+  // A sendable reminder (direct, or after disambiguation) opens the WhatsApp preview.
+  if (result.intent === "send_reminder" && result.status === "answer" && result.reminder?.wa_link) {
+    return <ReminderSheet customer={result.customer} notify={notify} onClose={onClose} onSent={onReminderSent} />;
+  }
 
   switch (result.status) {
     case "ready":
@@ -231,16 +252,10 @@ function NeedsAmountSheet({ result, busy, resolve, cancel, notify }) {
 }
 
 function AnswerSheet({ result, onClose }) {
-  const reminder = result.reminder;
   return (
     <Sheet title="Jawab" onClose={onClose}>
       <p className="answer-text">{result.answer || result.prompt}</p>
       <div className="actions">
-        {reminder?.wa_link && (
-          <a className="btn whatsapp" href={reminder.wa_link} target="_blank" rel="noopener noreferrer">
-            <Icon name="whatsapp" size={18} /> WhatsApp
-          </a>
-        )}
         <button type="button" className="btn primary" onClick={onClose}>Theek hai</button>
       </div>
     </Sheet>

@@ -470,3 +470,407 @@ def test_spa_fallback_serves_index_for_app_routes(client):
     assert '<div id="root"></div>' in response.text
     assert '<base href="/"' in response.text  # keeps relative asset URLs valid on nested paths
     assert client.post("/api/ledger/commit", json={}).status_code == 422  # API routes still win
+
+
+# ---------------------------------------------------------------- Phase 4 business Q&A & live Sarvam hooks
+
+import json  # noqa: E402
+import logging  # noqa: E402
+import re  # noqa: E402
+import time  # noqa: E402
+
+import httpx  # noqa: E402
+
+FAKE_KEY = "sk-test-DO-NOT-LEAK-9f8e7d"
+
+
+@pytest.mark.parametrize("question,expected_bits", [
+    ("Aaj ka hisaab kya hai?", ["Aaj ₹0 ka udhaar", "Kul baaki ₹7,490 hai, 10 customers par", "Salah:"]),
+    ("Pichle hafte ki sale aur margin?", ["Pichhle 7 din mein", "Margin on Sales", "Salah:"]),
+    ("Kaunsa item sabse zyada bikta hai?", ["Ab tak sabse zyada Milk bika — 15.5 litre, ₹930"]),
+    ("Koi restock suggestion?", ["Milk sabse zyada bik raha hai (15.5 litre ab tak)", "stock check"]),
+])
+def test_summary_query_mock_answers_from_sql(client, question, expected_bits):
+    result = process(client, question)
+    assert result["intent"] == "summary_query"
+    assert result["status"] == "answer"
+    for bit in expected_bits:
+        assert bit in result["answer"], (bit, result["answer"])
+    assert "profit" not in result["answer"].lower()
+
+
+def test_summary_mock_answer_tracks_new_entries(client):
+    key = process(client, "Arjun Singh ko 2 kilo atta")["idempotency_key"]
+    client.post("/api/ledger/commit", json={"idempotency_key": key})
+    assert "Aaj ₹80 ka udhaar likha gaya" in process(client, "Aaj ka hisaab kya hai?")["answer"]
+
+
+def test_mock_summary_numbers_are_all_grounded(client, db):
+    from app import ledger_service
+
+    with db() as conn:
+        for period in ("today", "last_7_days", "last_30_days"):
+            focus = {"period": period, "topics": ["sales", "margin", "top_item", "restock", "outstanding"]}
+            m = ledger_service.summary_metrics(conn, 1, period)
+            answer, source = voice_pipeline.phrase_summary(m, focus)
+            assert source == "template"
+            assert voice_pipeline.is_grounded(answer, voice_pipeline.summary_facts(m, focus))
+
+
+# ---- live-mode harness: real code paths, mocked Sarvam HTTP
+
+@pytest.fixture
+def live(client, monkeypatch):
+    """Switch to live mode and route all upstream HTTP to a mock Sarvam server."""
+    from app import config
+
+    monkeypatch.setattr(config, "MOCK_MODE", False)
+    monkeypatch.setattr(config, "SARVAM_API_KEY", FAKE_KEY)
+    monkeypatch.setattr(config, "LLM_PROVIDER", "sarvam")
+    monkeypatch.setattr(config, "LLM_MODEL", "sarvam-105b")
+    monkeypatch.setattr(config, "SARVAM_STT_MODEL", "saaras:v3")
+    monkeypatch.setattr(config, "SARVAM_TTS_MODEL", "bulbul:v3")
+    state = {"requests": [], "handler": None}
+
+    def transport(request):
+        state["requests"].append(request)
+        return state["handler"](request)
+
+    monkeypatch.setattr(voice_pipeline, "_client",
+                        lambda: httpx.Client(transport=httpx.MockTransport(transport), timeout=2.5))
+    return state
+
+
+def chat_reply(content):
+    return httpx.Response(200, json={"choices": [{"index": 0, "finish_reason": "stop",
+                                                  "message": {"role": "assistant", "content": content}}]})
+
+
+def assert_no_leaks(caplog, *secrets):
+    for secret in secrets:
+        assert secret not in caplog.text
+
+
+def test_live_summary_uses_grounded_llm_answer_and_sends_only_metrics(client, live, caplog):
+    caplog.set_level(logging.DEBUG)
+    question = "Pichle hafte ki sale aur margin?"
+    seen = {}
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen["body"] = body
+        facts = json.loads(body["messages"][1]["content"])
+        return chat_reply(json.dumps({"answer": f"{facts['period']} {facts['udhaar_likha']} udhaar aur "
+                                                f"{facts['jama_hua']} jama. Margin on Sales {facts['margin_on_sales']}."}))
+
+    live["handler"] = handler
+    result = process(client, question)
+    assert result["answer"].startswith("Pichhle 7 din mein ₹2,835 udhaar aur ₹2,450 jama")
+
+    request = live["requests"][0]
+    assert str(request.url) == "https://api.sarvam.ai/v1/chat/completions"
+    assert request.headers["api-subscription-key"] == FAKE_KEY
+    body = seen["body"]
+    assert body["model"] == "sarvam-105b"
+    assert body["response_format"] == {"type": "json_object"}
+    assert body["reasoning_effort"] is None
+    user_payload = body["messages"][1]["content"]
+    assert question not in user_payload and "hafte" not in user_payload  # metrics only, never the utterance
+    assert set(json.loads(user_payload)) >= {"period", "topics", "udhaar_likha", "margin_on_sales", "tip"}
+    assert_no_leaks(caplog, FAKE_KEY, question)
+
+
+@pytest.mark.parametrize("bad_answer", [
+    "Pichhle 7 din mein ₹3,000 ka udhaar likha gaya.",  # invented amount
+    "Margin on Sales 12% rahi.",                       # invented percentage
+    "Aapki bikri 2 guna badh gayi.",                   # invented number
+])
+def test_live_summary_rejects_hallucinated_numbers(client, live, caplog, bad_answer):
+    caplog.set_level(logging.DEBUG)
+    live["handler"] = lambda request: chat_reply(json.dumps({"answer": bad_answer}))
+    answer = process(client, "Pichle hafte ki sale aur margin?")["answer"]
+    assert answer.startswith("Pichhle 7 din mein ₹2,835 ka udhaar likha gaya")  # deterministic template
+    assert bad_answer not in answer
+    assert "rejected" in caplog.text
+    assert_no_leaks(caplog, FAKE_KEY, bad_answer)
+
+
+@pytest.mark.parametrize("failure", ["http_500", "timeout", "bad_json", "empty_content", "network"])
+def test_live_summary_falls_back_on_llm_failure(client, live, monkeypatch, caplog, failure):
+    from app import limits
+
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(limits, "UPSTREAM_TIMEOUT_SECONDS", 0.3)
+
+    def handler(request):
+        if failure == "http_500":
+            return httpx.Response(500, json={"error": {"message": f"bad key {FAKE_KEY}"}})
+        if failure == "timeout":
+            time.sleep(1.0)
+            return chat_reply('{"answer": "late"}')
+        if failure == "bad_json":
+            return chat_reply("not json at all")
+        if failure == "network":
+            raise httpx.ConnectError("boom", request=request)
+        return httpx.Response(200, json={"choices": [{"index": 0, "finish_reason": "length",
+                                                      "message": {"role": "assistant", "content": None}}]})
+
+    live["handler"] = handler
+    started = time.perf_counter()
+    result = process(client, "Aaj ka hisaab kya hai?")
+    assert time.perf_counter() - started < 1.0  # hard deadline, not the slow upstream
+    assert result["answer"].startswith("Aaj ₹0 ka udhaar likha gaya")
+    assert_no_leaks(caplog, FAKE_KEY, "Aaj ka hisaab")
+
+
+def _wav(seconds=1.0, rate=8000):
+    data = b"\x00\x00" * int(rate * seconds)
+    fmt = (b"fmt " + (16).to_bytes(4, "little") + (1).to_bytes(2, "little") + (1).to_bytes(2, "little")
+           + rate.to_bytes(4, "little") + (rate * 2).to_bytes(4, "little") + (2).to_bytes(2, "little")
+           + (16).to_bytes(2, "little"))
+    body = b"WAVE" + fmt + b"data" + len(data).to_bytes(4, "little") + data
+    return b"RIFF" + len(body).to_bytes(4, "little") + body
+
+
+def test_live_stt_payload_and_success(client, live, caplog):
+    caplog.set_level(logging.DEBUG)
+    spoken = "Ramesh Gupta ka kitna baaki hai"
+    live["handler"] = lambda request: httpx.Response(200, json={"request_id": "r1", "transcript": spoken,
+                                                                "language_code": "hi-IN"})
+    response = client.post("/api/voice/process-audio", files={"file": ("v.wav", _wav(), "audio/wav")},
+                           data={"language": "hi-IN"})
+    assert response.status_code == 200
+    assert response.json()["answer"] == "Ramesh Gupta ka ₹1,315 baaki hai."
+
+    request = live["requests"][0]
+    assert str(request.url) == "https://api.sarvam.ai/speech-to-text"
+    assert request.headers["api-subscription-key"] == FAKE_KEY
+    assert request.headers["content-type"].startswith("multipart/form-data")
+    form = request.read()
+    for part in (b'name="model"', b"saaras:v3", b'name="language_code"', b"hi-IN", b'name="file"'):
+        assert part in form
+    assert_no_leaks(caplog, FAKE_KEY, spoken)
+
+
+@pytest.mark.parametrize("status", [401, 500])
+def test_live_stt_failure_falls_back_to_text(client, live, caplog, status):
+    caplog.set_level(logging.DEBUG)
+    live["handler"] = lambda request: httpx.Response(status, json={"detail": "nope"})
+    result = client.post("/api/voice/process-audio", files={"file": ("v.wav", _wav(), "audio/wav")},
+                         data={"language": "hi-IN"}).json()
+    assert result["status"] == "retry"
+    assert result["fallback"] == "text"
+    assert f"HTTP {status}" in caplog.text
+    assert_no_leaks(caplog, FAKE_KEY)
+
+
+def test_live_stt_rejects_audio_over_15_seconds_before_upload(client, live):
+    live["handler"] = lambda request: pytest.fail("audio over the limit must not be uploaded")
+    response = client.post("/api/voice/process-audio", files={"file": ("v.wav", _wav(seconds=16), "audio/wav")},
+                           data={"language": "hi-IN"})
+    assert response.status_code == 413
+
+
+def test_live_tts_payload_success_and_fallback(client, live, caplog):
+    caplog.set_level(logging.DEBUG)
+    text = "Ramesh Gupta ka ₹1,315 baaki hai."
+    live["handler"] = lambda request: httpx.Response(200, json={"request_id": "r2", "audios": ["UklGRg=="]})
+    ok = client.post("/api/voice/speak", json={"text": text, "language": "hi-IN"}).json()
+    assert ok == {"fallback": None, "audio_base64": "UklGRg==", "content_type": "audio/wav"}
+
+    request = live["requests"][0]
+    assert str(request.url) == "https://api.sarvam.ai/text-to-speech"
+    assert request.headers["api-subscription-key"] == FAKE_KEY
+    assert json.loads(request.content) == {"text": text, "language_code": "hi-IN", "model": "bulbul:v3"}
+
+    live["handler"] = lambda request: httpx.Response(503)
+    assert client.post("/api/voice/speak", json={"text": text}).json()["fallback"] == "browser"
+    assert_no_leaks(caplog, FAKE_KEY, text)
+
+
+def test_live_llm_normalize_rescues_unknown_utterance(client, live, caplog):
+    caplog.set_level(logging.DEBUG)
+    odd = "arre woh wale bhai aaye the"
+
+    def handler(request):
+        body = json.loads(request.content)
+        assert body["response_format"] == {"type": "json_object"}
+        return chat_reply(json.dumps({"command": "Ramesh Gupta 500 rupaye jama"}))
+
+    live["handler"] = handler
+    result = process(client, odd)
+    assert len(live["requests"]) == 1, "rule parser should have failed and asked the LLM once"
+    assert result["intent"] == "payment_received"
+    assert result["totals"]["payment_paise"] == 50_000
+    assert_no_leaks(caplog, FAKE_KEY, odd)
+
+
+def test_zero_key_defaults_stay_mock(client):
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    assert re.search(r"^MOCK_MODE=true$", (root / ".env.example").read_text(encoding="utf-8"), re.M)
+    assert "MOCK_MODE: ${MOCK_MODE:-true}" in (root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert client.get("/api/health").json()["mock_mode"] is True
+
+
+# ---------------------------------------------------------------- regressions: rate lock, draft scrub, reminder intent
+
+RATE_CHANGED = "Item rate changed — please preview and confirm again"
+
+
+def set_rate(client, item_name, paise):
+    item = next(i for i in client.get("/api/items").json() if i["name"] == item_name)
+    assert client.patch(f"/api/items/{item['id']}", json={"unit_price_paise": paise}).status_code == 200
+
+
+def commit_key(client, key, **extra):
+    return client.post("/api/ledger/commit", json={"idempotency_key": key, **extra})
+
+
+def ledger_count(db):
+    with db() as conn:
+        return conn.execute("SELECT COUNT(*) FROM ledger_entries WHERE shop_id = 1").fetchone()[0]
+
+
+@pytest.mark.parametrize("new_rate", [9_900, 100, None])
+def test_rate_edit_after_preview_never_changes_committed_total(client, db, new_rate):
+    preview = process(client, "Arjun Singh ko 1 kilo atta")
+    assert preview["totals"]["credit_sale_paise"] == 4_000
+    set_rate(client, "Atta", new_rate)
+    before = ledger_count(db)
+
+    for _ in range(2):  # blindly retrying never gets through
+        refused = commit_key(client, preview["idempotency_key"])
+        assert refused.status_code == 409
+        assert refused.json()["detail"] == RATE_CHANGED
+    assert ledger_count(db) == before
+    assert customer_by_name(client, "Arjun Singh")["balance_paise"] == 100_000
+
+    # Previewing again shows the new state; only then can it be saved, at exactly that amount.
+    again = client.post("/api/voice/resolve", json={"idempotency_key": preview["idempotency_key"]}).json()
+    if new_rate is None:
+        assert again["status"] == "needs_amount"
+        assert commit_key(client, preview["idempotency_key"]).status_code == 409
+    else:
+        assert again["totals"]["credit_sale_paise"] == new_rate
+        saved = commit_key(client, preview["idempotency_key"])
+        assert saved.status_code == 200
+        assert sum(e["amount_paise"] for e in saved.json()["entries"]) == new_rate
+    assert_ledger_consistent(db)
+
+
+def test_rate_lock_covers_drafts_that_became_ready_through_resolve(client):
+    draft = process(client, "Ramesh ko 1 kilo atta")
+    gupta = customer_by_name(client, "Ramesh Gupta")
+    ready = client.post("/api/voice/resolve", json={
+        "idempotency_key": draft["idempotency_key"], "customer_id": gupta["id"]}).json()
+    assert ready["totals"]["credit_sale_paise"] == 4_000
+    set_rate(client, "Atta", 5_000)
+    assert commit_key(client, draft["idempotency_key"]).json()["detail"] == RATE_CHANGED
+
+
+def test_unrelated_or_explicit_amounts_are_not_blocked_by_rate_edits(client):
+    other_item = process(client, "Arjun Singh ko 1 kilo atta")
+    spoken_amount = process(client, "Arjun Singh ko 500 rupaye udhaar")
+    entered = process(client, "Priya Nair ko 1 litre sunflower oil")
+    client.post("/api/voice/resolve", json={"idempotency_key": entered["idempotency_key"], "amounts": {"0": 22_000}})
+    set_rate(client, "Cheeni", 9_900)
+    set_rate(client, "Sunflower Oil", 30_000)
+    for key, total in ((other_item, 4_000), (spoken_amount, 50_000), (entered, 22_000)):
+        saved = commit_key(client, key["idempotency_key"])
+        assert saved.status_code == 200, saved.text
+        assert sum(e["amount_paise"] for e in saved.json()["entries"]) == total
+
+
+def test_replaying_a_committed_draft_ignores_later_rate_edits(client):
+    key = process(client, "Arjun Singh ko 1 kilo atta")["idempotency_key"]
+    first = commit_key(client, key).json()
+    set_rate(client, "Atta", 9_900)
+    replay = commit_key(client, key).json()
+    assert replay["replayed"] is True and replay["group_id"] == first["group_id"]
+
+
+def all_drafts(db):
+    with db() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT idempotency_key, draft_json, status FROM pending_entries WHERE shop_id = 1")]
+
+
+def test_anonymize_scrubs_pending_entries(client, db):
+    new_details = {"customer_phone": "9000012345", "create_customer": True}
+    # Three drafts made before the customer existed: committed, still pending, and cancelled.
+    committed = process(client, "Mahesh ko dedh kilo atta likh do")["idempotency_key"]
+    pending = process(client, "Mahesh ko 1 kilo cheeni likh do")["idempotency_key"]
+    cancelled = process(client, "mahesh ko 2 kilo cheeni likh do")["idempotency_key"]
+    for key in (committed, pending, cancelled):
+        assert client.post("/api/voice/resolve", json={"idempotency_key": key, **new_details}).status_code == 200
+    client.post("/api/ledger/cancel", json={"idempotency_key": cancelled})
+    mahesh = commit_key(client, committed).json()["customer"]
+    # An unrelated person's draft must be left alone.
+    other = process(client, "Suresh ko 1 kilo atta likh do")["idempotency_key"]
+    # A later pending draft that targets the customer by id.
+    targeted = process(client, "Mahesh ko 1 kilo atta")["idempotency_key"]
+
+    assert client.delete(f"/api/customers/{mahesh['id']}?confirm=true", headers=PIN).status_code == 200
+
+    drafts = {d["idempotency_key"]: d for d in all_drafts(db)}
+    stored = " ".join(d["draft_json"] for d in drafts.values()).casefold()
+    assert "mahesh" not in stored and "9000012345" not in stored
+    for key in (committed, pending, cancelled):
+        saved_draft = json.loads(drafts[key]["draft_json"])
+        assert saved_draft["new_customer_name"] == "[deleted]"
+        assert saved_draft["customer_phone"] == "[deleted]"
+    assert drafts[committed]["status"] == "committed"
+    assert drafts[pending]["status"] == drafts[targeted]["status"] == "cancelled"
+    assert json.loads(drafts[other]["draft_json"])["new_customer_name"] == "Suresh"
+    assert drafts[other]["status"] == "pending"
+
+    # A scrubbed draft can never recreate a customer.
+    assert commit_key(client, pending).status_code == 409
+    assert client.post("/api/voice/resolve", json={"idempotency_key": pending, "create_customer": True}).status_code == 409
+    assert not [c for c in client.get("/api/customers").json() if c["name"] in ("Mahesh", "[deleted]")]
+    assert_ledger_consistent(db)
+
+
+def test_refused_anonymize_leaves_drafts_untouched(client, db):
+    key = process(client, "Mahesh ko 1 kilo cheeni likh do")["idempotency_key"]
+    client.post("/api/voice/resolve", json={"idempotency_key": key, "create_customer": True})
+    mahesh = commit_key(client, key).json()["customer"]
+    before = all_drafts(db)
+    assert client.delete(f"/api/customers/{mahesh['id']}", headers=PIN).status_code == 409  # balance not zero
+    assert client.delete(f"/api/customers/{mahesh['id']}?confirm=true", headers=WRONG_PIN).status_code == 401
+    assert all_drafts(db) == before
+
+
+def test_reminder_intent_survives_disambiguation(client, db):
+    gupta = customer_by_name(client, "Ramesh Gupta")
+    asked = process(client, "Ramesh ko reminder bhejo")
+    assert (asked["intent"], asked["status"]) == ("send_reminder", "disambiguate")
+    assert asked["idempotency_key"]
+    before = ledger_count(db)
+
+    picked = client.post("/api/voice/resolve", json={
+        "idempotency_key": asked["idempotency_key"], "customer_id": gupta["id"]})
+    assert picked.status_code == 200
+    body = picked.json()
+    assert (body["intent"], body["status"]) == ("send_reminder", "answer")
+    assert body["customer"]["id"] == gupta["id"]
+    assert body["reminder"]["wa_link"].startswith("https://wa.me/919876543210?text=")
+    preview = client.get(f"/api/customers/{gupta['id']}/reminder").json()
+    assert body["reminder"]["wa_link"] == preview["wa_link"]
+
+    refused = commit_key(client, asked["idempotency_key"])  # a reminder is never a ledger entry
+    assert refused.status_code == 409
+    assert ledger_count(db) == before
+
+
+def test_reminder_resolve_handles_no_phone_and_rejects_bad_choices(client):
+    key = process(client, "Ramesh ko reminder bhejo")["idempotency_key"]
+    yadav = customer_by_name(client, "Ramesh Yadav")
+    body = client.post("/api/voice/resolve", json={"idempotency_key": key, "customer_id": yadav["id"]}).json()
+    assert body["intent"] == "send_reminder"
+    assert body["reminder"]["wa_link"] is None and "phone number save nahi" in body["answer"]
+    outsider = customer_by_name(client, "Priya Nair")
+    for bad in ({"customer_id": outsider["id"]}, {"create_customer": True}, {}):
+        assert client.post("/api/voice/resolve", json={"idempotency_key": key, **bad}).status_code == 422

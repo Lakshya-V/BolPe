@@ -241,6 +241,7 @@ export default function Home({ health, settings, refreshKey, refresh, notify }) 
         <VoiceFlow flow={flow} live={live} notify={notify}
           onResult={(next) => setFlow((f) => ({ ...f, result: next }))}
           onCommitted={onCommitted}
+          onReminderSent={() => { setFlow(null); refresh(); }}
           onClose={() => setFlow(null)} />
       )}
     </div>
