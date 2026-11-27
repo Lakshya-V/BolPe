@@ -1,0 +1,33 @@
+# Patterns are relative to the build context root; "**/" matches at any depth.
+
+# VCS
+.git
+.gitignore
+
+# Secrets
+**/.env
+**/.env.*
+
+# Virtual environments
+**/.venv
+**/venv
+
+# Databases
+data/
+**/*.db*
+
+# Python caches
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+
+# Node & build artifacts
+**/node_modules
+frontend/dist
+backend/static
+# Current Vite outDir; remove once the build targets backend/static/
+backend/app/static
+
+# Not needed in the image
+tests/
+README.md

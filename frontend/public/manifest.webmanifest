@@ -1,0 +1,10 @@
+{
+  "name": "BolPe Khata",
+  "short_name": "BolPe",
+  "description": "Your voice-friendly khata",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f7f2e8",
+  "theme_color": "#f7f2e8",
+  "icons": []
+}

@@ -1,0 +1,36 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+
+# SQLite databases & journals
+*.db
+*.db-wal
+*.db-shm
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Node & build artifacts
+node_modules/
+frontend/dist/
+backend/static/
+# Current Vite outDir; remove once the build targets backend/static/
+backend/app/static/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+
+# Internal scratch notes
+scratch/
+notes/
+*.scratch.*
+*.local.md

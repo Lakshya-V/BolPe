@@ -1,0 +1,16 @@
+services:
+  bolpe:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      MOCK_MODE: ${MOCK_MODE:-true}
+      SARVAM_API_KEY: ${SARVAM_API_KEY:-}
+      APP_SECRET: ${APP_SECRET:-}
+      DB_PATH: /app/data/bolpe.db
+    volumes:
+      - bolpe-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  bolpe-data:

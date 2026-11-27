@@ -1,0 +1,53 @@
+# Security rules
+
+Every rule here is mandatory.
+
+## 1. Zero-key judge boot
+
+- The app must start via `docker compose up` and run the full voice-to-ledger demo when API keys are blank (`MOCK_MODE=true`).
+- Never crash on missing keys.
+- Show a subtle "Demo Voice Mode (No API Key Required)" badge.
+
+## 2. Secret hygiene
+
+- Never commit `.env`, keys, or credentials.
+- Keep `README.md` clean and public-ready.
+
+## 3. Money & group idempotency
+
+- Store all money in integer paise (₹1 = 100 paise).
+- Put a unique `idempotency_key` on `pending_entries` / the commit request.
+- Assign a shared `group_id` to all `ledger_entries` rows created in one commit (e.g. a mixed sale + payment).
+- Undo must reverse the entire `group_id` atomically, using compensating reversal rows (`reversal_of_id`).
+
+## 4. Shop PIN & server-side verification
+
+- Hash the 4-digit Shop PIN (default `1234`, for the demo) with bcrypt and store it as `pin_hash`.
+- Lock out for 60 seconds after 5 failed attempts.
+- Verify the `X-Shop-Pin` header server-side on every protected endpoint:
+  - PIN change
+  - UPI ID update
+  - customer anonymize / delete
+  - CSV export
+  - `/api/metrics`
+- Mask the PIN as `••••` in the UI.
+
+## 5. Soft-delete / anonymize customers
+
+- Never hard-delete a customer with ledger history; foreign keys must remain intact.
+- Instead, set the name to "Deleted Customer", set `phone = null`, and set `is_deleted = 1`.
+- Warn if `balance_paise != 0`.
+
+## 6. Multi-tenancy & SQLite hardening
+
+- Filter every SQL query by `shop_id`.
+- Set these on every connection:
+
+  ```sql
+  PRAGMA journal_mode=WAL;
+  PRAGMA foreign_keys=ON;
+  PRAGMA busy_timeout=5000;
+  ```
+
+- Use Pydantic v2.
+- Use parameterized `?` queries only.
