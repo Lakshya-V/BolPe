@@ -1,6 +1,8 @@
 // BolPe service worker: offline app shell only. Ledger data (/api/*) is never cached.
-const CACHE = "bolpe-shell-v2";
-const SHELL = ["/", "/manifest.json", "/icon.svg", "/icon-maskable.svg"];
+const CACHE = "bolpe-shell-v3";
+const SHELL = [
+  "/", "/manifest.json", "/icon.svg", "/icon-maskable.svg", "/icons/icon-192.png", "/icons/icon-512.png",
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)));
@@ -24,8 +26,11 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          const copy = response.clone();
-          caches.open(CACHE).then((cache) => cache.put("/", copy));
+          // Only a good HTML page may replace the offline shell.
+          if (response.ok && (response.headers.get("content-type") || "").includes("text/html")) {
+            const copy = response.clone();
+            caches.open(CACHE).then((cache) => cache.put("/", copy));
+          }
           return response;
         })
         .catch(() => caches.match("/")),
@@ -40,8 +45,10 @@ self.addEventListener("fetch", (event) => {
         (cached) =>
           cached ||
           fetch(request).then((response) => {
-            const copy = response.clone();
-            caches.open(CACHE).then((cache) => cache.put(request, copy));
+            if (response.ok) {
+              const copy = response.clone();
+              caches.open(CACHE).then((cache) => cache.put(request, copy));
+            }
             return response;
           }),
       ),

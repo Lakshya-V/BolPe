@@ -2,7 +2,8 @@ services:
   bolpe:
     build: .
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
+    # Values come from .env when present; otherwise these zero-key demo defaults apply.
     environment:
       MOCK_MODE: ${MOCK_MODE:-true}
       SARVAM_API_KEY: ${SARVAM_API_KEY:-}
@@ -14,6 +15,10 @@ services:
       DATABASE_PATH: /app/data/bolpe.db
     volumes:
       - bolpe-data:/app/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 
 volumes:

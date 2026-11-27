@@ -411,3 +411,62 @@ def test_fastapi_serves_built_spa_and_health(client):
     assert client.get("/sw.js").status_code == 200
     # API routes are never swallowed by the static mount.
     assert client.get("/api/does-not-exist").status_code == 404
+
+
+# ---------------------------------------------------------------- Phase 3 PWA assets & routing
+
+def _require_build():
+    from app.main import STATIC_DIR
+
+    if not (STATIC_DIR / "index.html").is_file():
+        pytest.skip("frontend not built; run `npm --prefix frontend run build` first")
+
+
+@pytest.mark.parametrize("path,content_type", [
+    ("/icons/icon-192.png", "image/png"),
+    ("/icons/icon-512.png", "image/png"),
+    ("/manifest.json", "application/manifest+json"),
+    ("/sw.js", "text/javascript"),
+])
+def test_pwa_files_return_200(client, path, content_type):
+    _require_build()
+    response = client.get(path)
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith(content_type)
+
+
+def test_manifest_icons_are_real_pngs_of_declared_size(client):
+    _require_build()
+    icons = client.get("/manifest.json").json()["icons"]
+    pngs = [i for i in icons if i["type"] == "image/png"]
+    assert sorted(i["sizes"] for i in pngs) == ["192x192", "512x512"]
+    assert all(i["purpose"] == "any maskable" for i in pngs)
+    assert any(i["type"] == "image/svg+xml" for i in icons)
+    for icon in icons:
+        response = client.get(icon["src"])
+        assert response.status_code == 200, icon["src"]
+        if icon["type"] == "image/png":
+            data = response.content
+            assert data[:8] == b"\x89PNG\r\n\x1a\n"
+            width, height = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+            assert f"{width}x{height}" == icon["sizes"]
+
+
+@pytest.mark.parametrize("path", [
+    "/assets/missing.js", "/assets/missing", "/icons/missing.png", "/icons/missing",
+    "/missing.png", "/some/nested/missing.js", "/api", "/api/unknown",
+])
+def test_missing_files_are_404_never_index_html(client, path):
+    _require_build()
+    response = client.get(path)
+    assert response.status_code == 404
+    assert '<div id="root">' not in response.text
+
+
+def test_spa_fallback_serves_index_for_app_routes(client):
+    _require_build()
+    response = client.get("/customers/ledger")
+    assert response.status_code == 200
+    assert '<div id="root"></div>' in response.text
+    assert '<base href="/"' in response.text  # keeps relative asset URLs valid on nested paths
+    assert client.post("/api/ledger/commit", json={}).status_code == 422  # API routes still win

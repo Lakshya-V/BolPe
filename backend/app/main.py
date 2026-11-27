@@ -1,7 +1,8 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import voice_pipeline
@@ -31,5 +32,48 @@ def health() -> dict:
     return {"status": "ok", "voice_mode": "live" if live else "demo", "mock_mode": not live}
 
 
-if STATIC_DIR.is_dir():
-    app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="frontend")
+# ---------------------------------------------------------------- frontend files
+# Order matters: real files are routed explicitly first; the SPA fallback is registered last
+# and never answers for a missing file, so a broken asset is a 404 instead of index.html.
+
+for _folder in ("assets", "icons"):
+    if (STATIC_DIR / _folder).is_dir():
+        app.mount(f"/{_folder}", StaticFiles(directory=STATIC_DIR / _folder), name=_folder)
+
+
+def _static_file(name: str, media_type: str, cache: str = "no-cache") -> FileResponse:
+    path = STATIC_DIR / name
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(path, media_type=media_type, headers={"Cache-Control": cache})
+
+
+@app.api_route("/manifest.json", methods=["GET", "HEAD"], include_in_schema=False)
+def manifest() -> FileResponse:
+    return _static_file("manifest.json", "application/manifest+json")
+
+
+@app.api_route("/sw.js", methods=["GET", "HEAD"], include_in_schema=False)
+def service_worker() -> FileResponse:
+    return _static_file("sw.js", "text/javascript")
+
+
+@app.api_route("/icon.svg", methods=["GET", "HEAD"], include_in_schema=False)
+def icon_svg() -> FileResponse:
+    return _static_file("icon.svg", "image/svg+xml")
+
+
+@app.api_route("/icon-maskable.svg", methods=["GET", "HEAD"], include_in_schema=False)
+def icon_maskable_svg() -> FileResponse:
+    return _static_file("icon-maskable.svg", "image/svg+xml")
+
+
+_RESERVED_PREFIXES = {"api", "assets", "icons"}
+
+
+@app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+def spa_fallback(full_path: str) -> FileResponse:
+    parts = full_path.split("/")
+    if parts[0] in _RESERVED_PREFIXES or "." in parts[-1]:
+        raise HTTPException(status_code=404, detail="Not found")
+    return _static_file("index.html", "text/html")
