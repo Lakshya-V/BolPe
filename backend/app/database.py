@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS customers (
     is_doorstep INTEGER NOT NULL DEFAULT 0 CHECK (is_doorstep IN (0, 1)),
     balance_paise INTEGER NOT NULL DEFAULT 0,
     is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1)),
+    last_reminded_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -138,11 +139,19 @@ def write_tx(connection: sqlite3.Connection) -> Generator[sqlite3.Connection]:
     connection.execute("COMMIT")
 
 
+def _migrate(connection: sqlite3.Connection) -> None:
+    """Additive column migrations for databases created by earlier builds."""
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(customers)")}
+    if "last_reminded_at" not in columns:
+        connection.execute("ALTER TABLE customers ADD COLUMN last_reminded_at TEXT")
+
+
 def initialize_db() -> None:
     from app import seed  # local import avoids a cycle
 
     with connect() as connection:
         connection.executescript(SCHEMA)
         with write_tx(connection):
+            _migrate(connection)
             if connection.execute("SELECT 1 FROM shops LIMIT 1").fetchone() is None:
                 seed.seed_demo_shop(connection)

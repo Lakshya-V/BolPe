@@ -1,0 +1,54 @@
+/** Integer paise -> "₹1,315" / "₹1,250.50" with Indian grouping. */
+export function rupees(paise) {
+  if (paise === null || paise === undefined) return "—";
+  const negative = paise < 0;
+  const abs = Math.abs(paise);
+  const whole = Math.floor(abs / 100);
+  const rem = abs % 100;
+  return `${negative ? "-" : ""}₹${whole.toLocaleString("en-IN")}${rem ? "." + String(rem).padStart(2, "0") : ""}`;
+}
+
+/** "45", "45.5", "₹1,200.50" -> integer paise without floating-point maths. */
+export function rupeesToPaise(input) {
+  const cleaned = String(input ?? "").trim().replace(/[₹,\s]/g, "");
+  const match = /^(\d{1,9})(?:\.(\d{1,2}))?$/.exec(cleaned);
+  if (!match) return null;
+  const paise = Number(match[1]) * 100 + Number((match[2] || "").padEnd(2, "0"));
+  return paise > 0 ? paise : null;
+}
+
+export function paiseToInput(paise) {
+  if (paise === null || paise === undefined) return "";
+  const whole = Math.floor(paise / 100);
+  const rem = paise % 100;
+  return rem ? `${whole}.${String(rem).padStart(2, "0")}` : String(whole);
+}
+
+const UNIT = { kg: "kg", l: "litre", pc: "pc" };
+export function quantity(milli, unit) {
+  if (milli === null || milli === undefined) return "";
+  return `${milli / 1000} ${UNIT[unit] || unit || ""}`.trim();
+}
+
+export function daysSince(iso) {
+  return Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 86_400_000));
+}
+
+export function timeAgo(iso) {
+  const seconds = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
+  if (seconds < 60) return "abhi";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} min pehle`;
+  if (seconds < 86_400) return `${Math.floor(seconds / 3600)} ghante pehle`;
+  const days = Math.floor(seconds / 86_400);
+  return days === 1 ? "kal" : `${days} din pehle`;
+}
+
+export function digitsOnly(text) {
+  return String(text ?? "").replace(/\D/g, "");
+}
+
+/** Accept 10-digit Indian mobiles (optionally +91 / 0 prefixed). */
+export function validMobile(text) {
+  const digits = digitsOnly(text).replace(/^(91|0)(?=\d{10}$)/, "");
+  return /^[6-9]\d{9}$/.test(digits) ? digits : null;
+}

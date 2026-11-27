@@ -26,8 +26,9 @@ app.include_router(settings.router)
 
 
 @app.get("/api/health")
-def health() -> dict[str, str]:
-    return {"status": "ok", "voice_mode": "live" if voice_pipeline.live_voice_enabled() else "demo"}
+def health() -> dict:
+    live = voice_pipeline.live_voice_enabled()
+    return {"status": "ok", "voice_mode": "live" if live else "demo", "mock_mode": not live}
 
 
 if STATIC_DIR.is_dir():

@@ -42,7 +42,7 @@ def shift_clock(monkeypatch, seconds):
 # ---------------------------------------------------------------- boot & seed
 
 def test_zero_key_boot_runs_demo_without_network(client):
-    assert client.get("/api/health").json() == {"status": "ok", "voice_mode": "demo"}
+    assert client.get("/api/health").json() == {"status": "ok", "voice_mode": "demo", "mock_mode": True}
     caps = client.get("/api/voice/capabilities").json()
     assert caps["voice_mode"] == "demo"
     assert caps["demo_badge"] == "Demo Voice Mode (No API Key Required)"
@@ -353,3 +353,61 @@ def test_whatsapp_reminder_link_and_queries(client):
 def test_doorstep_filter(client):
     names = {c["name"] for c in client.get("/api/customers?doorstep=true").json()}
     assert names == {"Ramesh Gupta", "Ramesh Yadav", "Fatima Begum", "Geeta Devi"}
+
+
+# ---------------------------------------------------------------- Phase 2 backend support
+
+def test_reminder_mark_sent_sets_timestamp(client):
+    gupta = customer_by_name(client, "Ramesh Gupta")
+    assert gupta["last_reminded_at"] is None
+    marked = client.post(f"/api/customers/{gupta['id']}/reminder/sent")
+    assert marked.status_code == 200
+    assert marked.json()["last_reminded_at"] is not None
+    assert customer_by_name(client, "Ramesh Gupta")["last_reminded_at"] == marked.json()["last_reminded_at"]
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("ramesh", {"Ramesh Gupta", "Ramesh Yadav"}),
+    ("रमेश", {"Ramesh Gupta", "Ramesh Yadav"}),
+    ("ரமேஷ்", {"Ramesh Gupta", "Ramesh Yadav"}),
+    ("b12", {"Ramesh Gupta"}),
+    ("B-12", {"Ramesh Gupta"}),
+    ("doodh", {"Ramesh Yadav"}),
+])
+def test_customer_search_handles_scripts_and_house_numbers(client, query, expected):
+    found = {c["name"] for c in client.get("/api/customers", params={"q": query}).json()}
+    assert found == expected
+
+
+def test_top_overdue_customers_excludes_recent_only_dues(client):
+    top = client.get("/api/analytics/summary").json()["top_overdue_customers"]
+    assert 0 < len(top) <= 5
+    names = [c["name"] for c in top]
+    assert "Karthik Raman" not in names  # only a 2-day-old sale
+    assert all(c["overdue_paise"] > 0 for c in top)
+    assert top[0]["overdue_30_plus_paise"] >= top[-1]["overdue_30_plus_paise"]
+
+
+# ---------------------------------------------------------------- built SPA served by FastAPI
+
+def test_fastapi_serves_built_spa_and_health(client):
+    from app.main import STATIC_DIR
+
+    if not (STATIC_DIR / "index.html").is_file():
+        pytest.skip("frontend not built; run `npm --prefix frontend run build` first")
+
+    assert client.get("/api/health").status_code == 200
+
+    page = client.get("/")
+    assert page.status_code == 200
+    assert page.headers["content-type"].startswith("text/html")
+    assert '<div id="root"></div>' in page.text
+
+    asset = next(p for p in (STATIC_DIR / "assets").iterdir() if p.suffix == ".js")
+    assert client.get(f"/assets/{asset.name}").status_code == 200
+
+    manifest = client.get("/manifest.json")
+    assert manifest.status_code == 200 and manifest.json()["start_url"] == "/"
+    assert client.get("/sw.js").status_code == 200
+    # API routes are never swallowed by the static mount.
+    assert client.get("/api/does-not-exist").status_code == 404

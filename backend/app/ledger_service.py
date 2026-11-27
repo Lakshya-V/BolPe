@@ -30,7 +30,8 @@ def load_catalog(conn: sqlite3.Connection, shop_id: int) -> tuple[list[dict], li
 
 def get_customer(conn: sqlite3.Connection, shop_id: int, customer_id: int, include_deleted: bool = False) -> dict | None:
     row = conn.execute(
-        """SELECT id, name, phone, house, tag, is_doorstep, balance_paise, is_deleted, created_at, updated_at
+        """SELECT id, name, phone, house, tag, is_doorstep, balance_paise, is_deleted, last_reminded_at,
+                  created_at, updated_at
            FROM customers WHERE shop_id = ? AND id = ?""", (shop_id, customer_id)).fetchone()
     if row is None or (row["is_deleted"] and not include_deleted):
         return None
@@ -54,6 +55,7 @@ def customer_view(customer: dict) -> dict:
         "tag": customer.get("tag"),
         "is_doorstep": bool(customer.get("is_doorstep")),
         "balance_paise": customer["balance_paise"],
+        "last_reminded_at": customer.get("last_reminded_at"),
     }
 
 
@@ -464,16 +466,37 @@ def build_reminder(conn: sqlite3.Connection, shop_id: int, customer: dict) -> di
 
 def aging_buckets(conn: sqlite3.Connection, shop_id: int, customer_id: int | None = None) -> dict:
     """Age each positive balance FIFO: payments clear the oldest unreversed sales first."""
+    totals = {"0_7_days": 0, "8_30_days": 0, "30_plus_days": 0}
+    for buckets in _aging_by_customer(conn, shop_id, customer_id).values():
+        for key, value in buckets.items():
+            totals[key] += value
+    return totals
+
+
+def top_overdue_customers(conn: sqlite3.Connection, shop_id: int, limit: int = 5) -> list[dict]:
+    """Customers ranked by udhaar older than 7 days."""
+    ranked = []
+    for cid, buckets in _aging_by_customer(conn, shop_id).items():
+        overdue = buckets["8_30_days"] + buckets["30_plus_days"]
+        if overdue > 0:
+            customer = get_customer(conn, shop_id, cid, include_deleted=True)
+            ranked.append({**customer_view(customer), "overdue_paise": overdue,
+                           "overdue_30_plus_paise": buckets["30_plus_days"]})
+    ranked.sort(key=lambda c: (c["overdue_30_plus_paise"], c["overdue_paise"]), reverse=True)
+    return ranked[:limit]
+
+
+def _aging_by_customer(conn: sqlite3.Connection, shop_id: int, customer_id: int | None = None) -> dict[int, dict]:
     now = timeutil.now_utc()
-    buckets = {"0_7_days": 0, "8_30_days": 0, "30_plus_days": 0}
     params: list = [shop_id]
     where = "shop_id = ? AND balance_paise > 0"
     if customer_id is not None:
         where += " AND id = ?"
         params.append(customer_id)
     balances = {r["id"]: r["balance_paise"] for r in conn.execute(f"SELECT id, balance_paise FROM customers WHERE {where}", params)}
+    result = {cid: {"0_7_days": 0, "8_30_days": 0, "30_plus_days": 0} for cid in balances}
     if not balances:
-        return buckets
+        return result
     sales = conn.execute(
         """SELECT o.customer_id, o.amount_paise, o.created_at FROM ledger_entries o
            WHERE o.shop_id = ? AND o.entry_type = 'credit_sale'
@@ -490,8 +513,8 @@ def aging_buckets(conn: sqlite3.Connection, shop_id: int, customer_id: int | Non
         remaining[sale["customer_id"]] = left - portion
         days = (now - timeutil.parse_iso(sale["created_at"])).days
         key = "0_7_days" if days <= 7 else "8_30_days" if days <= 30 else "30_plus_days"
-        buckets[key] += portion
-    return buckets
+        result[sale["customer_id"]][key] += portion
+    return result
 
 
 def analytics_summary(conn: sqlite3.Connection, shop_id: int) -> dict:
@@ -529,6 +552,7 @@ def analytics_summary(conn: sqlite3.Connection, shop_id: int) -> dict:
         "customers_with_dues": balances["debtors"],
         "active_customers": balances["active"],
         "aging": aging_buckets(conn, shop_id),
+        "top_overdue_customers": top_overdue_customers(conn, shop_id),
         "margin_on_sales": {
             "label": "Margin on Sales",
             "period_days": 30,

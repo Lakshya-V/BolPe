@@ -207,6 +207,11 @@ def _tokenize(text: str) -> list[str]:
     return tokens
 
 
+def romanize(text: str) -> list[str]:
+    """Map Devanagari/Tamil words to the romanized lexicon (used for customer search)."""
+    return _tokenize(_normalize_text(text or ""))
+
+
 def _house_pattern(house: str | None) -> re.Pattern | None:
     if not house:
         return None

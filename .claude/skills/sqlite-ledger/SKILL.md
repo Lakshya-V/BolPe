@@ -19,6 +19,18 @@ Money, PIN, deletion, tenancy, and connection rules are in `SECURITY.md`.
 | `daily_summaries` | |
 | `item_stats` | |
 
+## Signed `amount_paise` convention
+
+`ledger_entries.amount_paise` is signed from the shop's view of what the customer owes:
+
+| `entry_type` | Sign | Meaning |
+| --- | --- | --- |
+| `credit_sale` | `> 0` | Customer owes more |
+| `payment_received` | `< 0` | Customer owes less |
+| `reversal` | `= -original` | Cancels the row in `reversal_of_id` |
+
+So `customers.balance_paise == SUM(ledger_entries.amount_paise)` for every customer, and a negative balance is an advance. CHECK constraints in the schema enforce the signs. Never store an unsigned payment.
+
 ## Consistent seed data
 
 - **Shop:** Lakshmi Kirana & General Store (Owner: Suresh Kumar, PIN: `1234`, UPI: `lakshmikirana@upi`). This is fictional demo data.

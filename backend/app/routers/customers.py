@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app import database, ledger_service, timeutil
+from app import database, ledger_service, timeutil, voice_pipeline
 from app.auth import current_shop_id, require_shop_pin
 from app.money import format_rupees, normalize_phone
 from app.schemas import CustomerCreate, CustomerUpdate, ItemUpdate
@@ -32,16 +32,29 @@ def list_customers(
 ) -> list[dict]:
     sql = "SELECT * FROM customers WHERE shop_id = ? AND is_deleted = 0"
     params: list = [shop_id]
-    if q:
-        sql += " AND (name LIKE ? ESCAPE '\\' OR house LIKE ? ESCAPE '\\')"
-        like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        params += [like, like]
     if doorstep is not None:
         sql += " AND is_doorstep = ?"
         params.append(int(doorstep))
     sql += " ORDER BY name, id"
     with database.connect() as conn:
-        return [ledger_service.customer_view(dict(r)) for r in conn.execute(sql, params)]
+        rows = [dict(r) for r in conn.execute(sql, params)]
+    if q and q.strip():
+        rows = [r for r in rows if _matches(r, q)]
+    return [ledger_service.customer_view(r) for r in rows]
+
+
+def _compact(text: str) -> str:
+    return "".join(ch for ch in text.lower() if ch.isalnum())
+
+
+def _matches(customer: dict, query: str) -> bool:
+    """Match name / house / tag by raw text, or by romanized Devanagari/Tamil words."""
+    haystack = " ".join(filter(None, [customer["name"], customer.get("house"), customer.get("tag")])).lower()
+    raw = query.strip().lower()
+    if raw in haystack or (_compact(raw) and _compact(raw) in _compact(haystack)):
+        return True
+    terms = [t for t in voice_pipeline.romanize(query) if t.isascii() and len(t) >= 2]
+    return bool(terms) and all(t in haystack for t in terms)
 
 
 @router.post("/api/customers", status_code=201)
@@ -121,6 +134,16 @@ def reminder(customer_id: int, shop_id: int = Depends(current_shop_id)) -> dict:
     if result["wa_link"] is None:
         raise HTTPException(status_code=409, detail=result["error"])
     return result
+
+
+@router.post("/api/customers/{customer_id}/reminder/sent")
+def mark_reminder_sent(customer_id: int, shop_id: int = Depends(current_shop_id)) -> dict:
+    now = timeutil.to_iso(timeutil.now_utc())
+    with database.connect() as conn, database.write_tx(conn):
+        _require(conn, shop_id, customer_id)
+        conn.execute("UPDATE customers SET last_reminded_at = ? WHERE id = ? AND shop_id = ?",
+                     (now, customer_id, shop_id))
+        return ledger_service.customer_view(_require(conn, shop_id, customer_id))
 
 
 @router.get("/api/items")
