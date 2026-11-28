@@ -48,6 +48,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "SARVAM_API_KEY", "")
     monkeypatch.setattr(config, "OPENAI_API_KEY", "")
     monkeypatch.setattr(config, "NEURAL_TTS_ENABLED", True)
+    monkeypatch.setattr(config, "LIVE_API_DAILY_LIMIT", 150)
     monkeypatch.setattr(limits, "BCRYPT_ROUNDS", 4)  # fast hashing in tests only
 
     from app.main import app

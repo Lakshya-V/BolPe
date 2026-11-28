@@ -2078,3 +2078,209 @@ def test_offer_discount_validation(client, body):
 def test_single_customer_discount_speech_is_not_a_broadcast(client, db, utterance):
     customers, items = catalogs(db)
     assert voice_pipeline.parse_utterance(utterance, customers, items).intent != "broadcast_offer"
+
+
+# ---------------------------------------------------------------- live API daily cap
+
+
+def set_limit(monkeypatch, value):
+    from app import config
+
+    monkeypatch.setattr(config, "LIVE_API_DAILY_LIMIT", value)
+
+
+def usage_rows(db):
+    with db() as conn:
+        return [tuple(r) for r in conn.execute("SELECT day, calls, limit_warned FROM api_usage ORDER BY day")]
+
+
+def sarvam_ok(request):
+    """A mock Sarvam that answers every endpoint successfully."""
+    if request.url.path == "/speech-to-text":
+        return httpx.Response(200, json={"transcript": "Ramesh Gupta ka kitna baaki hai"})
+    if request.url.path == "/text-to-speech":
+        return httpx.Response(200, json={"audios": ["UklGRg=="]})
+    return chat_reply(json.dumps({"answer": "Live jawab.", "command": "Ramesh Gupta 500 rupaye jama"}))
+
+
+def audio_request(client):
+    return client.post("/api/voice/process-audio", files={"file": ("v.wav", _wav(), "audio/wav")},
+                       data={"language": "hi-IN"}).json()
+
+
+def cap_warnings(caplog):
+    return [r for r in caplog.records if "LIVE_API_DAILY_LIMIT" in r.getMessage()]
+
+
+def test_daily_cap_falls_back_cleanly_for_every_kind_of_call(client, live, neural, monkeypatch, db, caplog):
+    caplog.set_level(logging.DEBUG)
+    set_limit(monkeypatch, 2)
+    live["handler"] = sarvam_ok
+
+    # Within the cap: both calls really go upstream.
+    assert process(client, "Aaj ka hisaab kya hai?")["answer"] == "Live jawab."
+    assert speak_request(client)["audio_base64"] == "UklGRg=="
+    assert len(live["requests"]) == 2
+
+    # Cap reached: every path still works, and nothing else is sent upstream.
+    summary_answer = process(client, "Aaj ka hisaab kya hai?")
+    assert summary_answer["status"] == "answer"
+    assert summary_answer["answer"].startswith("Aaj ₹0 ka udhaar likha gaya")  # SQL template
+
+    spoken = speak_request(client, text="Ramesh Gupta ka baaki")
+    assert spoken["content_type"] == "audio/mpeg"  # edge-tts takes over
+    assert neural == [("Ramesh Gupta ka baaki", "hi-IN-SwaraNeural")]
+
+    parsed = process(client, "Karthik ko 1 kilo atta likh do")
+    assert parsed["status"] == "ready"  # deterministic parser, and saving still works
+    assert commit_key(client, parsed["idempotency_key"]).status_code == 200
+    assert process(client, "arre woh wale bhai aaye the")["intent"] == "unknown"  # no LLM rewrite
+
+    heard = audio_request(client)
+    assert (heard["status"], heard["fallback"], heard["live_limit_reached"]) == ("retry", "text", True)
+    assert "limit poori ho gayi" in heard["prompt"]
+
+    assert len(live["requests"]) == 2
+    assert usage_rows(db)[0][1] == 2  # blocked attempts are not counted
+
+    # The app is told to listen with the browser instead of uploading audio.
+    health = client.get("/api/health").json()
+    assert health == {"status": "ok", "voice_mode": "demo", "mock_mode": False, "live_limit_reached": True}
+    assert client.get("/api/voice/capabilities").json()["voice_mode"] == "demo"
+
+    # Exactly one warning, with no key, transcript or spoken text.
+    warnings = cap_warnings(caplog)
+    assert len(warnings) == 1 and warnings[0].levelno == logging.WARNING
+    assert_no_leaks(caplog, FAKE_KEY, "Ramesh Gupta ka baaki", "Karthik ko 1 kilo", "arre woh")
+
+
+def test_health_is_unchanged_while_under_the_cap(client, live):
+    assert client.get("/api/health").json() == {"status": "ok", "voice_mode": "live", "mock_mode": False}
+
+
+def test_cap_survives_a_restart_and_warns_only_once(client, live, neural, monkeypatch, db, caplog):
+    from app import database
+
+    caplog.set_level(logging.DEBUG)
+    set_limit(monkeypatch, 1)
+    live["handler"] = sarvam_ok
+    speak_request(client)
+    database.initialize_db()  # restart
+    for _ in range(3):
+        assert speak_request(client)["content_type"] == "audio/mpeg"
+    assert len(live["requests"]) == 1
+    assert usage_rows(db)[0][1:] == (1, 1)
+    assert len(cap_warnings(caplog)) == 1
+
+
+def test_cap_resets_at_midnight_ist_not_utc(client, live, neural, monkeypatch, db):
+    from datetime import datetime, timezone
+
+    set_limit(monkeypatch, 1)
+    live["handler"] = sarvam_ok
+    clock = {"now": datetime(2026, 3, 10, 18, 20, tzinfo=timezone.utc)}  # 23:50 IST on the 10th
+    monkeypatch.setattr(timeutil, "now_utc", lambda: clock["now"])
+    assert speak_request(client)["content_type"] == "audio/wav"
+    assert speak_request(client)["content_type"] == "audio/mpeg"
+    clock["now"] = datetime(2026, 3, 10, 18, 40, tzinfo=timezone.utc)  # 00:10 IST on the 11th
+    assert speak_request(client)["content_type"] == "audio/wav"
+    assert [row[0] for row in usage_rows(db)] == ["2026-03-10", "2026-03-11"]
+
+
+def test_failed_upstream_calls_count_toward_the_cap(client, live, neural, monkeypatch, db):
+    set_limit(monkeypatch, 5)
+    live["handler"] = lambda request: httpx.Response(503)
+    assert speak_request(client) == BROWSER_FALLBACK  # an ordinary failure still uses the browser
+    assert neural == []
+    assert usage_rows(db)[0][1] == 1
+
+
+def test_zero_means_unlimited(client, live, monkeypatch, db, caplog):
+    caplog.set_level(logging.DEBUG)
+    set_limit(monkeypatch, 0)
+    live["handler"] = sarvam_ok
+    for _ in range(6):
+        assert speak_request(client)["content_type"] == "audio/wav"
+    assert len(live["requests"]) == 6 and usage_rows(db)[0][1] == 6
+    assert cap_warnings(caplog) == []
+    assert "live_limit_reached" not in client.get("/api/health").json()
+
+
+def test_concurrent_calls_cannot_exceed_the_cap(client, monkeypatch, db):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app import api_usage
+
+    set_limit(monkeypatch, 10)
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        granted = list(pool.map(lambda _: api_usage.reserve(), range(60)))
+    assert granted.count(True) == 10
+    assert usage_rows(db)[0][1] == 10
+
+
+def test_openai_llm_calls_share_the_cap(client, live, monkeypatch):
+    from app import config
+
+    monkeypatch.setattr(config, "LLM_PROVIDER", "openai")
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "sk-openai-fake")
+    set_limit(monkeypatch, 1)
+    live["handler"] = sarvam_ok
+    assert process(client, "Aaj ka hisaab kya hai?")["answer"] == "Live jawab."
+    assert process(client, "Aaj ka hisaab kya hai?")["answer"].startswith("Aaj ₹0")
+    assert [r.url.host for r in live["requests"]] == ["api.openai.com"]
+
+
+def test_demo_mode_never_uses_the_allowance(client, neural, monkeypatch, db):
+    set_limit(monkeypatch, 1)
+    process(client, "Aaj ka hisaab kya hai?")
+    speak_request(client)
+    assert audio_request(client).get("live_limit_reached") is None
+    assert usage_rows(db) == []
+
+
+def test_capped_speech_respects_the_neural_off_switch(client, live, neural, monkeypatch):
+    from app import config
+
+    set_limit(monkeypatch, 1)
+    monkeypatch.setattr(config, "NEURAL_TTS_ENABLED", False)
+    live["handler"] = sarvam_ok
+    speak_request(client)
+    assert speak_request(client) == BROWSER_FALLBACK
+    assert neural == []
+
+
+def test_fresh_shop_reset_does_not_reset_the_cap(client, live, neural, monkeypatch, db):
+    set_limit(monkeypatch, 1)
+    live["handler"] = sarvam_ok
+    speak_request(client)
+    assert client.post("/api/settings/reset-demo", headers=PIN).status_code == 200
+    assert speak_request(client)["content_type"] == "audio/mpeg"
+    assert usage_rows(db)[0][1] == 1
+
+
+def test_blocked_audio_message_is_spoken_in_english(client, live, neural, monkeypatch):
+    set_limit(monkeypatch, 1)
+    live["handler"] = sarvam_ok
+    speak_request(client)
+    client.patch("/api/settings/voice", json={"preferred_language": "en-IN"})
+    assert audio_request(client)["speech_text"] == "Today's live voice limit is reached. Tap the mic again, or type."
+
+
+@pytest.mark.parametrize("value,expected", [
+    (None, 150), ("150", 150), (" 20 ", 20), ("0", 0), ("", 150), ("-5", 150), ("abc", 150), ("1.5", 150),
+])
+def test_daily_limit_is_read_from_the_environment(value, expected):
+    from app import config
+
+    assert config._as_limit(value, 150) == expected
+
+
+def test_daily_limit_defaults_are_shipped():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    assert re.search(r"^LIVE_API_DAILY_LIMIT=150$", (root / ".env.example").read_text(encoding="utf-8"), re.M)
+    assert "LIVE_API_DAILY_LIMIT: ${LIVE_API_DAILY_LIMIT:-150}" in (
+        root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert '_as_limit(os.getenv("LIVE_API_DAILY_LIMIT"), 150)' in (
+        root / "backend" / "app" / "config.py").read_text(encoding="utf-8")

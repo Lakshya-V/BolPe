@@ -21,7 +21,7 @@ def _record(result: dict, started: float) -> dict:
 
 @router.get("/capabilities")
 def capabilities() -> dict:
-    live = voice_pipeline.live_voice_enabled()
+    live = voice_pipeline.live_voice_active()
     return {
         "voice_mode": "live" if live else "demo",
         "demo_badge": None if live else limits.DEMO_BADGE,
@@ -75,6 +75,9 @@ def process_audio(
             prompt=(voice_pipeline.RETRY_PROMPT + " ya text likhiye") if live
             else "Demo Voice Mode: text ya preset chip use karein",
         )
+        if live and not voice_pipeline.live_voice_active():
+            result.update(live_limit_reached=True,
+                          prompt="Aaj ki live voice limit poori ho gayi. Mic dobara dabaiye ya likhiye.")
         with database.connect() as conn:
             result = ledger_service.with_voice_fields(conn, shop_id, result, language)
         return _record(result, started)
@@ -113,9 +116,13 @@ def speak(body: SpeakRequest, shop_id: int = Depends(current_shop_id)) -> dict:
     if gender is None:
         with database.connect() as conn:
             gender = ledger_service.voice_preferences(conn, shop_id)["voice_gender"]
-    if voice_pipeline.live_voice_enabled():
-        audio, content_type = voice_pipeline.synthesize(body.text, body.language, gender), "audio/wav"
-    else:  # demo mode: Indian neural voice, no API key
+    live = voice_pipeline.live_voice_enabled()
+    audio, content_type = None, "audio/wav"
+    if live:
+        audio = voice_pipeline.synthesize(body.text, body.language, gender)
+    # Demo mode, or today's live allowance is used up: the no-key neural voice (if enabled).
+    # An ordinary Sarvam failure still goes straight to the browser voice.
+    if audio is None and (not live or not voice_pipeline.live_voice_active()):
         audio, content_type = neural_tts.synthesize(body.text, body.language, gender), "audio/mpeg"
     if audio is None:
         return {"fallback": "browser", "audio_base64": None, "content_type": None}

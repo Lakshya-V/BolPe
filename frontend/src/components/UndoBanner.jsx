@@ -4,6 +4,8 @@ import Icon from "./Icon.jsx";
 /** Live countdown for the 10-second group undo window. */
 export default function UndoBanner({ undo, onUndo, onExpire }) {
   const [now, setNow] = useState(Date.now());
+  // If the banner mounts late, the CSS animation starts part-way through.
+  const [elapsedAtMount] = useState(() => Math.max(0, undo.durationMs - (undo.deadline - Date.now())));
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 200);
     return () => clearInterval(timer);
@@ -23,7 +25,12 @@ export default function UndoBanner({ undo, onUndo, onExpire }) {
       <button type="button" className="btn undo-btn" onClick={() => onUndo(undo.groupId)} disabled={undo.busy}>
         <Icon name="undo" size={18} /> Undo ({seconds}s)
       </button>
-      <span className="undo-progress" style={{ transform: `scaleX(${remainingMs / undo.durationMs})` }} />
+      {/* The animation drives the bar; with reduced motion it is off and the transform steps instead. */}
+      <span className="undo-progress" aria-hidden="true" style={{
+        transform: `scaleX(${remainingMs / undo.durationMs})`,
+        animationDuration: `${undo.durationMs}ms`,
+        animationDelay: `-${elapsedAtMount}ms`,
+      }} />
     </div>
   );
 }

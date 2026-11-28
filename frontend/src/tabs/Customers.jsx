@@ -42,28 +42,35 @@ export default function Customers({
         <p className="muted">{customers.length} log khate mein</p>
       </header>
 
+      <section className="card filter-card" aria-label="Khojein aur filter">
+        <label className="search">
+          <Icon name="search" size={18} />
+          <input type="search" value={query} onChange={(e) => setQuery(e.target.value)}
+            placeholder="Naam, रमेश, ரமேஷ், B-12…" aria-label="Customer khojiye" />
+        </label>
+
+        <label className="toggle">
+          <input type="checkbox" checked={doorstep} onChange={(e) => setDoorstep(e.target.checked)} />
+          <span className="switch" aria-hidden="true" />
+          <span>
+            <strong>Doorstep / House-No Collection</strong>
+            <small>Ghar jaakar vasooli · bina phone wale customers</small>
+          </span>
+        </label>
+      </section>
+
       <OfferCard language={settings?.preferred_language === "en-IN" ? "en-IN" : "hi-IN"} notify={notify}
         request={offerRequest} onRequestHandled={onOfferHandled} refreshKey={refreshKey} />
 
-      <label className="search">
-        <Icon name="search" size={18} />
-        <input type="search" value={query} onChange={(e) => setQuery(e.target.value)}
-          placeholder="Naam, रमेश, ரமேஷ், B-12…" aria-label="Customer khojiye" />
-      </label>
+      <section className="customer-section" aria-label="Khata list">
+        <div className="section-head">
+          <h2>Khata list</h2>
+          {!loading && <small>{shown.length} · {doorstep ? "ghar ke number se" : "sabse zyada baaki pehle"}</small>}
+        </div>
+        {loading && <p className="muted">Load ho raha hai…</p>}
+        {!loading && shown.length === 0 && <p className="muted">Koi customer nahi mila</p>}
 
-      <label className="toggle">
-        <input type="checkbox" checked={doorstep} onChange={(e) => setDoorstep(e.target.checked)} />
-        <span className="switch" aria-hidden="true" />
-        <span>
-          <strong>Doorstep / House-No Collection</strong>
-          <small>Ghar jaakar vasooli · bina phone wale customers</small>
-        </span>
-      </label>
-
-      {loading && <p className="muted">Load ho raha hai…</p>}
-      {!loading && shown.length === 0 && <p className="muted">Koi customer nahi mila</p>}
-
-      <ul className="customer-list">
+        <ul className="customer-list">
         {shown.map((c) => (
           <li key={c.id} className="customer-card">
             <button type="button" className="customer-main" onClick={() => setHistoryFor(c)}>
@@ -98,7 +105,8 @@ export default function Customers({
             </div>
           </li>
         ))}
-      </ul>
+        </ul>
+      </section>
 
       <ItemRates notify={notify} refreshKey={refreshKey} />
 

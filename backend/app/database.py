@@ -86,6 +86,14 @@ CREATE TABLE IF NOT EXISTS daily_summaries (
     PRIMARY KEY (shop_id, day)
 );
 
+CREATE TABLE IF NOT EXISTS api_usage (
+    shop_id INTEGER NOT NULL REFERENCES shops(id),
+    day TEXT NOT NULL,  -- IST date
+    calls INTEGER NOT NULL DEFAULT 0,
+    limit_warned INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (shop_id, day)
+);
+
 CREATE TABLE IF NOT EXISTS item_stats (
     shop_id INTEGER NOT NULL REFERENCES shops(id),
     item_id INTEGER NOT NULL REFERENCES items(id),

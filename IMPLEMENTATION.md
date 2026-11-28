@@ -42,6 +42,7 @@ BolPe is a voice-first khata (shop udhaar ledger) for Indian kirana stores. This
 | `stock.py` | Opt-in stock reads and manual changes |
 | `offers.py` | WhatsApp offer messages and links |
 | `neural_tts.py` | Demo-mode Indian neural voices via `edge-tts` |
+| `api_usage.py` | Daily cap on Sarvam / OpenAI requests |
 | `ledger_service.py` | Drafts, edge statuses, commit, undo, reminders, analytics |
 | `ledger_store.py` | Low-level ledger writes, reversals, balance and rollup updates |
 | `database.py`, `seed.py` | Schema, connection settings, startup migrations, demo data |
@@ -81,6 +82,7 @@ The container runs as the unprivileged `bolpe` user, with all Linux capabilities
 | `LLM_MODEL` | `sarvam-105b` (set an OpenAI model ID if the provider is `openai`) |
 | `OPENAI_API_KEY` | blank |
 | `NEURAL_TTS_ENABLED` | `true` |
+| `LIVE_API_DAILY_LIMIT` | `150` (`0` = unlimited) |
 | `DATABASE_PATH` | `./data/bolpe.db` |
 
 ---
@@ -179,6 +181,8 @@ Seeded on first start, when no shop exists: the fictional *Lakshmi Kirana & Gene
 - Fresh Shop Reset keeps the shop name, owner name and PIN. Change them in Settings afterwards.
 - Offer messages have no opt-in or opt-out list. The shopkeeper is responsible for whom they message.
 - In demo mode, `edge-tts` sends each spoken sentence, which can include customer names and balances, to Microsoft. `NEURAL_TTS_ENABLED=false` stops it; the browser's voice is used, which for some browser voices is itself an online vendor service. `/api/voice/speak` is unauthenticated, so anyone who can reach the server can use it to synthesize text.
+- The API endpoints that trigger Sarvam or OpenAI calls are unauthenticated too: anyone who can reach the server can use up the day's allowance. The cap limits request count, not money, and a single request's cost varies.
+- When the cap is reached in live mode, spoken text goes to Microsoft via `edge-tts` instead of Sarvam, unless `NEURAL_TTS_ENABLED=false`.
 - In live LLM mode, an overdue tip can include a customer's name. An LLM rewrite of an unrecognised command sends the command text to the provider.
 
 **Voice**
@@ -394,7 +398,7 @@ In normal operation, application code never updates or deletes `ledger_entries` 
 - Undo inserts one reversal per original under a new `group_id`, atomically.
 - `reversal_of_id` is `UNIQUE`, so a row can be reversed only once, even if two requests race.
 
-Tables: `shops`, `customers`, `items`, `pending_entries`, `ledger_entries`, `daily_summaries`, `item_stats`. Every connection sets `journal_mode=WAL`, `foreign_keys=ON` and `busy_timeout=5000`. Writes use `BEGIN IMMEDIATE`. The app serves a single shop (`shop_id = 1`), and its queries are scoped by shop.
+Tables: `shops`, `customers`, `items`, `pending_entries`, `ledger_entries`, `daily_summaries`, `item_stats`, `api_usage`. Every connection sets `journal_mode=WAL`, `foreign_keys=ON` and `busy_timeout=5000`. Writes use `BEGIN IMMEDIATE`. The app serves a single shop (`shop_id = 1`), and its queries are scoped by shop.
 
 **Migrations** run at startup. New columns are added in place. Because SQLite cannot change `NOT NULL` or `CHECK` rules, an older `ledger_entries` table is copied into the new shape in one transaction, keeping every row and ID, with a foreign-key check before commit. Back up a database you care about before upgrading.
 
@@ -461,7 +465,19 @@ Ledger rows and the balance stay. The customer disappears from lists, search and
 
 Sarvam calls use the `api-subscription-key` header. With `LLM_PROVIDER=openai`, chat goes to OpenAI with a Bearer token and without `reasoning_effort`. Each Sarvam or LLM call has a 2.5-second deadline; timeouts and errors fall back to browser speech, text input or the template.
 
-**Demo voices.** When live voice is off, `/api/voice/speak` uses `en-IN-NeerjaNeural` / `PrabhatNeural`, `hi-IN-SwaraNeural` / `MadhurNeural` or `ta-IN-PallaviNeural` / `ValluvarNeural` (female / male) and returns base64 MP3 in the same shape as Sarvam. It has a hard 3-second limit and returns `{"fallback": "browser"}` on any failure; after two failures in a row it returns that at once for 30 seconds. Logs record only the failure type. A Sarvam failure in live mode goes straight to the browser voice. With `NEURAL_TTS_ENABLED=false`, `edge-tts` is never called and the response is the browser fallback; any value other than `true`, `1`, `yes` or `on` counts as false. The switch is read at startup and does not affect Sarvam or LLM calls. The UI reuses one audio element, stops any clip and browser speech before the next, and silences itself before opening the mic.
+**Daily cap.** Every Sarvam or OpenAI request first reserves a slot in `api_usage` (one row per shop per IST day) inside a `BEGIN IMMEDIATE` transaction, so concurrent requests cannot exceed `LIVE_API_DAILY_LIMIT`. Reservations count even if the request then fails; blocked ones are not counted. If the count cannot be recorded, a capped request is not made. The count survives restarts and Fresh Shop Reset. One warning per day is logged when the limit is reached.
+
+| Once capped | Behaviour |
+| --- | --- |
+| Command rewrite | Skipped; the deterministic parser's result stands |
+| Business answer | SQL template |
+| Speech-to-text | No upload; `retry` with `live_limit_reached: true` |
+| Text-to-speech | `edge-tts` (or browser fallback if disabled or unavailable) |
+| `/api/health`, `/api/voice/capabilities` | `voice_mode: "demo"`, so the app listens with the browser. Health also adds `live_limit_reached: true`; `mock_mode` stays `false` |
+
+The UI reloads health when a response carries `live_limit_reached`. If it has not reloaded yet, the next mic tap may get that response once, then switches to browser recognition. If the browser has no speech recognition, type instead.
+
+**Demo voices.** When live voice is off, `/api/voice/speak` uses `en-IN-NeerjaNeural` / `PrabhatNeural`, `hi-IN-SwaraNeural` / `MadhurNeural` or `ta-IN-PallaviNeural` / `ValluvarNeural` (female / male) and returns base64 MP3 in the same shape as Sarvam. It has a hard 3-second limit and returns `{"fallback": "browser"}` on any failure; after two failures in a row it returns that at once for 30 seconds. Logs record only the failure type. A Sarvam failure in live mode goes straight to the browser voice. With `NEURAL_TTS_ENABLED=false`, `edge-tts` is never called and the response is the browser fallback; any value other than `true`, `1`, `yes` or `on` counts as false. The switch is read at startup and does not affect Sarvam or LLM calls. `edge-tts` is also used in live mode once the daily cap below is reached. The UI reuses one audio element, stops any clip and browser speech before the next, and silences itself before opening the mic.
 
 The voice pipeline's failure logs record the operation and HTTP status or error type, not keys, transcripts or response bodies. uvicorn's access log records request URLs, which includes customer search text (`?q=`).
 
@@ -477,7 +493,7 @@ The voice pipeline's failure logs record the operation and HTTP status or error 
 
 | Method | Path | PIN | Purpose |
 | --- | --- | :---: | --- |
-| GET | `/api/health` | | Status, `voice_mode`, `mock_mode` |
+| GET | `/api/health` | | Status, `voice_mode`, `mock_mode`; `live_limit_reached` when capped |
 | GET | `/api/voice/capabilities` | | Voice mode, limits, languages, live model IDs |
 | GET | `/api/voice/presets` | | Demo utterances |
 | POST | `/api/voice/process` | | Interpret text; may create a draft |
@@ -518,7 +534,7 @@ npm --prefix frontend run build   # otherwise the static-file tests are skipped
 pytest -q
 ```
 
-The suite has **320 tests** (counting parameterized cases) in `tests/test_bolpe.py`. Database tests use a fresh temporary SQLite file, guards block real `httpx` and `aiohttp` calls, and the neural voice is simulated. Tests lower the bcrypt cost for speed.
+The suite has **341 tests** (counting parameterized cases) in `tests/test_bolpe.py`. Database tests use a fresh temporary SQLite file, guards block real `httpx` and `aiohttp` calls, and the neural voice is simulated. Tests lower the bcrypt cost for speed.
 
 | Area | Tests | What is verified |
 | --- | :---: | --- |
@@ -549,9 +565,10 @@ The suite has **320 tests** (counting parameterized cases) in `tests/test_bolpe.
 | Offer broadcast | 19 | Recipients, encoding, no invented details or balances, validation, test-number flag, voice parameters |
 | Fresh Shop Reset | 5 | PIN and lockout, full wipe with no re-seed, empty shop usable, not reachable by voice |
 | Shop profile | 9 | PIN required; new names used after reset and restart in settings, reminders and offers; line breaks flattened; blank, long, partial and extra fields rejected |
-| Neural demo voices | 30 | All six voice mappings; fallback on errors, empty audio and the time limit; cooldown; no text in logs; live mode never uses it; `NEURAL_TTS_ENABLED` off switch, its parsing and shipped defaults; pinned package |
+| Neural demo voices | 30 | All six voice mappings; fallback on errors, empty audio and the time limit; cooldown; no text in logs; ordinary live failures don't use it; `NEURAL_TTS_ENABLED` off switch, its parsing and shipped defaults; pinned package |
 | Demo presets | 19 | Exact order and categories; each preset's result; direct udhaar and corrected sales commit for the right customer; a correction without a customer saves nothing; advance amount |
 | Item discount offers | 23 | Voice item and discount extraction; messages for every template; validation; single-customer speech is not broadcast |
+| Live API daily cap | 21 | Fallback for each kind of call with nothing sent upstream; one warning without secrets; restart and reset persistence; IST midnight; failed calls count; unlimited; concurrency; OpenAI; privacy switch; setting parsing and shipped defaults |
 
 Several live-mode tests also check that a fake API key, and where relevant the spoken or generated text, do not appear in captured logs.
 

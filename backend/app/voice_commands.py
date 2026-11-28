@@ -259,6 +259,8 @@ def _english_speech(result: dict) -> str | None:
         item = result["lines"][result["missing_amount_lines"][0]]["item_name"]
         return f"There is no saved rate for {item}. How many rupees?"
     if status == "retry":
+        if result.get("live_limit_reached"):
+            return "Today's live voice limit is reached. Tap the mic again, or type."
         if "Kis customer" in result["prompt"]:
             return "Whose account is this? Please say it again with the name."
         return "I could not hear that clearly. Please say it again."

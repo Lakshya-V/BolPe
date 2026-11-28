@@ -22,7 +22,7 @@ from decimal import Decimal, InvalidOperation
 
 import httpx
 
-from app import config, limits, voice_commands
+from app import api_usage, config, limits, voice_commands
 from app import metrics as metrics_module
 from app.money import to_milli, to_paise
 
@@ -836,7 +836,7 @@ def phrase_summary(metrics: dict, focus: dict) -> tuple[str, str]:
     """Return (answer, source). Live LLM phrasing only if grounded; otherwise the template."""
     facts = summary_facts(metrics, focus)
     fallback = template_summary(facts)
-    if not llm_available():
+    if not llm_available() or not api_usage.reserve():
         return fallback, "template"
     metrics_module.incr("upstream_llm_calls")
     answer = _with_deadline(_chat_json, _SUMMARY_SYSTEM_PROMPT,
@@ -888,7 +888,13 @@ _NORMALIZE_SYSTEM_PROMPT = (
 
 
 def live_voice_enabled() -> bool:
+    """Is live Sarvam voice configured?"""
     return not config.MOCK_MODE and bool(config.SARVAM_API_KEY)
+
+
+def live_voice_active() -> bool:
+    """Configured and still within today's call allowance."""
+    return live_voice_enabled() and not api_usage.limit_reached()
 
 
 def llm_available() -> bool:
@@ -976,14 +982,14 @@ def _sarvam_tts(text: str, language: str, speaker: str) -> str | None:
 
 
 def transcribe(audio: bytes, filename: str, content_type: str, language: str) -> tuple[str, float] | None:
-    if not live_voice_enabled():
+    if not live_voice_enabled() or not api_usage.reserve():
         return None
     metrics_module.incr("upstream_stt_calls")
     return _with_deadline(_sarvam_stt, audio, filename or "voice.webm", content_type or "audio/webm", language)
 
 
 def llm_normalize(text: str) -> str | None:
-    if not llm_available():
+    if not llm_available() or not api_usage.reserve():
         return None
     metrics_module.incr("upstream_llm_calls")
     command = _with_deadline(_chat_json, _NORMALIZE_SYSTEM_PROMPT, text, "command", 300)
@@ -991,7 +997,7 @@ def llm_normalize(text: str) -> str | None:
 
 
 def synthesize(text: str, language: str, voice_gender: str = "female") -> str | None:
-    if not live_voice_enabled():
+    if not live_voice_enabled() or not api_usage.reserve():
         return None
     metrics_module.incr("upstream_tts_calls")
     return _with_deadline(_sarvam_tts, text, language, TTS_SPEAKERS[voice_gender])

@@ -28,8 +28,13 @@ app.include_router(settings.router)
 
 @app.get("/api/health")
 def health() -> dict:
-    live = voice_pipeline.live_voice_enabled()
-    return {"status": "ok", "voice_mode": "live" if live else "demo", "mock_mode": not live}
+    configured = voice_pipeline.live_voice_enabled()
+    active = voice_pipeline.live_voice_active()
+    # voice_mode drives how the app listens; mock_mode only says whether live voice is configured.
+    status = {"status": "ok", "voice_mode": "live" if active else "demo", "mock_mode": not configured}
+    if configured and not active:
+        status["live_limit_reached"] = True
+    return status
 
 
 # ---------------------------------------------------------------- frontend files

@@ -117,7 +117,7 @@ export default function OfferCard({ language, notify, request, onRequestHandled,
         )}
         <div className="input-row">
           <input value={fields.discount} maxLength={40} onChange={update("discount")}
-            placeholder="Discount / Offer: 10% ya ₹5 off" aria-label="Discount or offer" />
+            placeholder="10% ya ₹5 off" aria-label="Discount or offer" />
           <button type="submit" className="btn primary" disabled={busy || !ready}>
             {busy ? "…" : "Links banayein"}
           </button>

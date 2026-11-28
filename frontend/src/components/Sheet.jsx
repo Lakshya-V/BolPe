@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import Icon from "./Icon.jsx";
+import SpeakingWave from "./SpeakingWave.jsx";
 
 /** Bottom sheet dialog, constrained to the 390px phone shell. */
 export default function Sheet({ title, onClose, children, className = "" }) {
@@ -9,7 +10,8 @@ export default function Sheet({ title, onClose, children, className = "" }) {
   useEffect(() => {
     const onKey = (event) => event.key === "Escape" && closeRef.current?.();
     window.addEventListener("keydown", onKey);
-    if (!ref.current?.contains(document.activeElement)) ref.current?.focus();
+    // preventScroll: the sheet is still sliding up when it takes focus
+    if (!ref.current?.contains(document.activeElement)) ref.current?.focus({ preventScroll: true });
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
@@ -20,6 +22,7 @@ export default function Sheet({ title, onClose, children, className = "" }) {
         <span className="sheet-grip" aria-hidden="true" />
         <header className="sheet-head">
           <h2>{title}</h2>
+          <SpeakingWave />
           {onClose && (
             <button type="button" className="icon-btn" aria-label="Band karein" onClick={onClose}>
               <Icon name="close" size={20} />

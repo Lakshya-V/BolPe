@@ -46,12 +46,15 @@ h2 { font-size: 1rem; font-weight: 600; }
   margin: 0 auto;
 }
 @media (min-width: 480px) {
-  body { display: grid; place-items: center; min-height: 100vh; padding: 24px 0; }
+  body { display: grid; place-items: center; min-height: 100vh; padding: 0; }
   .shell {
     width: 390px;
     height: 844px;
+    max-height: calc(100dvh - 32px);
+    margin: 16px auto;
     border-radius: 36px;
     overflow: hidden;
+    overflow: clip; /* unlike hidden, focus and scrollIntoView cannot scroll the frame */
     box-shadow: 0 30px 60px rgba(48, 56, 43, 0.25), 0 0 0 10px #2B3127;
     transform: translateZ(0); /* contain fixed-position sheets inside the frame */
   }
@@ -62,7 +65,11 @@ h2 { font-size: 1rem; font-weight: 600; }
   padding: 18px 16px 24px;
   padding-top: max(18px, env(safe-area-inset-top));
   -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  animation: tab-fade 150ms ease-out;
 }
+.screen::-webkit-scrollbar { display: none; }
 .offline-bar { background: var(--crimson); color: var(--cream); text-align: center; font-size: 0.8rem; padding: 4px; }
 
 /* ---------- Tab bar ---------- */
@@ -153,20 +160,24 @@ input:focus, select:focus { border-color: var(--green); outline: none; box-shado
   background: radial-gradient(circle at 35% 30%, #4A6650, var(--green) 70%);
   color: var(--cream); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
   box-shadow: 0 0 0 10px rgba(52, 75, 56, 0.1), 0 14px 30px rgba(52, 75, 56, 0.35);
-  transition: transform 0.15s ease;
+  position: relative;
 }
-.mic-btn:active { transform: scale(0.96); }
-.mic-btn.listening { background: var(--crimson); animation: pulse 1.2s ease-out infinite; }
+.mic-btn::before, .mic-btn::after {
+  content: ""; position: absolute; inset: -2px; border-radius: 50%; border: 3px solid var(--crimson);
+  opacity: 0; pointer-events: none;
+}
+.mic-btn.listening { background: var(--crimson); box-shadow: 0 0 0 10px rgba(185, 28, 28, 0.14), 0 14px 30px rgba(185, 28, 28, 0.3); }
+.mic-btn.listening::before { animation: mic-ring 1.5s ease-out infinite; }
+.mic-btn.listening::after { animation: mic-ring 1.5s ease-out 0.75s infinite; }
 .mic-btn.processing { opacity: 0.8; }
 .mic-label { font-weight: 700; font-size: 0.95rem; }
 .mic-hint { margin: 12px 0 0; font-size: 0.8rem; color: var(--muted); }
 .timer-track { width: 160px; height: 5px; background: var(--border); border-radius: 3px; margin-top: 8px; overflow: hidden; }
 .timer-track span { display: block; height: 100%; background: var(--crimson); transform-origin: left; transition: transform 0.25s linear; }
-@keyframes pulse {
-  0% { box-shadow: 0 0 0 0 rgba(185, 28, 28, 0.45), 0 14px 30px rgba(185, 28, 28, 0.3); }
-  100% { box-shadow: 0 0 0 26px rgba(185, 28, 28, 0), 0 14px 30px rgba(185, 28, 28, 0.3); }
+@keyframes mic-ring {
+  from { transform: scale(1); opacity: 0.7; }
+  to { transform: scale(1.34); opacity: 0; }
 }
-@media (prefers-reduced-motion: reduce) { .mic-btn.listening { animation: none; } }
 
 .chips { display: flex; flex-direction: column; gap: 8px; margin: 8px 0 12px; }
 .chip-btn {
@@ -199,8 +210,9 @@ input:focus, select:focus { border-color: var(--green); outline: none; box-shado
 .undo-btn { background: var(--amber); color: #1F1A0E; min-height: 40px; }
 .undo-progress {
   position: absolute; left: 0; bottom: 0; height: 3px; width: 100%; background: var(--amber);
-  transform-origin: left; transition: transform 0.2s linear;
+  transform-origin: left; animation: undo-drain 10s linear forwards; /* duration is set inline */
 }
+@keyframes undo-drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
 
 .recent h2 { margin-bottom: 8px; }
 .feed { list-style: none; margin: 0; padding: 0; background: var(--cream); border: 1px solid var(--border); border-radius: var(--radius); }
@@ -214,13 +226,14 @@ input:focus, select:focus { border-color: var(--green); outline: none; box-shado
 /* ---------- Sheets ---------- */
 .backdrop {
   position: fixed; inset: 0; z-index: 30; background: rgba(48, 56, 43, 0.45);
-  display: flex; align-items: flex-end; justify-content: center; animation: fade 0.15s ease;
+  display: flex; align-items: flex-end; justify-content: center; animation: fade 200ms ease-out;
 }
 .sheet {
   width: 100%; max-width: 390px; max-height: 88%; overflow-y: auto; background: var(--paper);
   border-radius: 22px 22px 0 0; padding: 8px 16px calc(18px + env(safe-area-inset-bottom));
-  animation: rise 0.2s ease; outline: none;
+  animation: sheet-up 200ms ease-out; outline: none;
 }
+@keyframes sheet-up { from { transform: translateY(100%); } to { transform: none; } }
 .sheet.tall { min-height: 70%; }
 .sheet-grip { display: block; width: 40px; height: 4px; border-radius: 2px; background: var(--border); margin: 4px auto 8px; }
 .sheet-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
@@ -349,8 +362,6 @@ input:focus, select:focus { border-color: var(--green); outline: none; box-shado
 .fill.out { background: var(--crimson); }
 .fill.in { background: var(--green); }
 .fill.green { background: #5F7C63; }
-.margin-card strong { font-size: 1.8rem; color: var(--green); display: block; }
-.margin-card .muted { margin: 0; }
 .note { font-size: 0.76rem; color: var(--muted); margin: 8px 0 0; padding-top: 8px; border-top: 1px dashed var(--border); }
 .stacked { display: flex; height: 14px; border-radius: 7px; overflow: hidden; gap: 2px; margin-bottom: 12px; }
 .stacked span { flex-basis: 0; min-width: 0; }
@@ -397,7 +408,6 @@ input:focus, select:focus { border-color: var(--green); outline: none; box-shado
 .seg-wide { margin-bottom: 12px; }
 .seg-wide button { flex: 1; min-height: 40px; font-size: 0.9rem; }
 .voice-language { margin-bottom: 8px; }
-.total-card strong { display: block; font-size: 1.8rem; color: var(--green); margin-bottom: 8px; }
 
 /* ---------- Stock, offers, fresh shop ---------- */
 .rates summary .chip { margin-left: 8px; }
@@ -423,6 +433,93 @@ input:focus, select:focus { border-color: var(--green); outline: none; box-shado
 .offer-list small { color: var(--muted); font-size: 0.72rem; }
 .demo-notice { margin: 10px 0 0; font-size: 0.74rem; color: var(--muted); text-align: center; border: 1px dashed var(--border); border-radius: 8px; padding: 4px 8px; }
 .demo-notice.real { color: var(--crimson); border-color: var(--crimson); background: var(--crimson-soft); font-weight: 600; }
-.danger-zone { border-color: #E8B4AE; }
 .profile-form { margin-bottom: 12px; }
 .actions .btn.danger { margin-top: 0; }
+
+/* ---------- Section hierarchy ---------- */
+.section-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; min-height: 22px; }
+.card .section-head h2, .section-head h2 { margin: 0; }
+.section-head small { color: var(--muted); font-size: 0.74rem; text-align: right; }
+
+/* Home: header + balance, voice hero, activity */
+.home-top { margin-bottom: 14px; }
+.home-top .summary-card { padding: 12px 16px; border-radius: 18px; }
+.home-top .summary-card strong { font-size: 1.8rem; line-height: 1.2; margin: 0 0 4px; }
+.home-top .summary-meta { gap: 0; font-size: 0.76rem; }
+.home-top .shop-head { margin-bottom: 8px; }
+.status-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 12px; }
+.status-row .demo-badge { max-width: none; text-align: left; border-radius: 999px; padding: 4px 10px; }
+.voice-pill {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 26px; padding: 3px 10px; border-radius: 999px;
+  background: var(--green-soft); color: var(--green); font-size: 0.7rem; font-weight: 600;
+}
+.undo-banner + .hero { margin-top: 12px; }
+.home-top + .undo-banner { margin-top: 0; }
+.hero { padding: 14px; }
+.hero .mic-zone { padding: 16px 0 14px; }
+.hero .chips { margin: 0 0 10px; }
+.hero .chip-btn { background: var(--paper); }
+.hero .cash-btn { margin: 0 0 10px; }
+.hero .preset-drawer { background: var(--paper); box-shadow: none; margin: 0; }
+.recent { padding: 14px 0 4px; }
+.recent .section-head, .recent > p { padding: 0 14px; }
+.recent .feed { border: 0; border-top: 1px solid var(--border); border-radius: 0; background: transparent; }
+
+/* Customers: filters, offers, khata list */
+.filter-card { padding: 12px; }
+.filter-card .search { background: var(--paper); }
+.filter-card .toggle { margin: 12px 2px 0; }
+.customer-section { margin-bottom: 14px; }
+.customer-section .section-head { padding: 0 2px; }
+.customer-section .customer-list { margin-bottom: 0; }
+.customer-main > b { min-width: 76px; text-align: right; }
+
+/* Analytics: 2-column KPI grid */
+.period-bar { margin-bottom: 10px; background: var(--cream); border: 1px solid var(--border); }
+.period-bar button { flex: 1; min-height: 36px; font-size: 0.82rem; }
+.kpi-grid { margin-bottom: 8px; }
+.kpi-grid .stat { min-width: 0; gap: 2px; }
+.kpi-grid .stat b { font-size: 1.35rem; line-height: 1.25; overflow-wrap: anywhere; }
+.kpi-grid .total-card { background: var(--green); border-color: var(--green); color: var(--cream); }
+.kpi-grid .total-card small, .kpi-grid .total-card span { color: rgba(255, 254, 250, 0.82); }
+.kpi-note { margin: 0 2px 14px; font-size: 0.74rem; color: var(--muted); }
+
+/* Settings: four grouped cards */
+.settings-group h3 { margin: 0 0 8px; font-size: 0.86rem; font-weight: 600; color: var(--green); }
+.setting-block { padding-top: 14px; border-top: 1px solid var(--border); }
+.setting-block + .setting-block { margin-top: 14px; }
+.setting-block > p:first-of-type { margin-top: 0; }
+.setting-block > p:last-child { margin-bottom: 0; }
+.setting-block.danger-zone { border: 1px solid #E8B4AE; border-radius: 12px; padding: 12px; background: rgba(248, 227, 224, 0.35); }
+.setting-block.danger-zone h3 { color: var(--crimson); }
+
+/* Aligned rupee figures */
+.summary-card strong, .summary-meta, .feed b, .customer-main > b, .history-head b, .aging-mini, .stat b, .meter-label b,
+.aging-tiles b, .rank b, .lines b, .balance-move b, .option small, .offer-list small, .stock-count, .rates input {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Micro-animations ---------- */
+@keyframes tab-fade { from { opacity: 0; } to { opacity: 1; } }
+
+.voice-wave { display: inline-flex; align-items: center; gap: 2px; height: 14px; color: var(--green); }
+.sheet-head .voice-wave { margin-right: auto; margin-left: 10px; }
+.voice-wave i { width: 3px; height: 14px; border-radius: 2px; background: currentColor; transform: scaleY(0.4); animation: wave 0.9s ease-in-out infinite; }
+.voice-wave i:nth-child(2) { animation-delay: 0.15s; transform: scaleY(0.9); }
+.voice-wave i:nth-child(3) { animation-delay: 0.3s; transform: scaleY(0.6); }
+@keyframes wave { 0%, 100% { transform: scaleY(0.35); } 50% { transform: scaleY(1); } }
+
+.feed li.fresh { animation: row-fresh 1.2s ease-out; }
+@keyframes row-fresh { from { background-color: var(--amber-soft); } to { background-color: transparent; } }
+
+:is(.btn, .chip-btn, .icon-btn, .option, .tabbar button, .offer-templates button, .item-picks button, .seg button,
+  .preset-run, .voice-fab, .mic-btn) { transition: transform 150ms ease, background-color 150ms ease, border-color 150ms ease; }
+:is(.btn, .chip-btn, .icon-btn, .option, .tabbar button, .offer-templates button, .item-picks button, .seg button,
+  .preset-run, .voice-fab, .mic-btn):not(:disabled):active { transform: scale(0.98); }
+
+/* Must stay last: no movement at all for people who ask for less of it. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  :active { transform: none !important; }
+  .mic-btn.listening::before { opacity: 0.55; transform: scale(1.1); } /* a still ring still says "listening" */
+}

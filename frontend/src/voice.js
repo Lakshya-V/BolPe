@@ -142,8 +142,26 @@ let sequence = 0; // only the newest utterance may be cancelled by its owner
 let player = null; // one shared <audio> element, so two clips can never play at once
 const FETCH_LIMIT_MS = 4500; // the server gives up after 3 s (neural) or 2.5 s (Sarvam)
 
+// "Is the app talking right now?" for the on-screen wave. True only while audio is audible.
+let speaking = false;
+const speakingListeners = new Set();
+
+function setSpeaking(value) {
+  if (speaking === value) return;
+  speaking = value;
+  speakingListeners.forEach((listener) => listener());
+}
+
+export const isSpeaking = () => speaking;
+
+export function subscribeSpeaking(listener) {
+  speakingListeners.add(listener);
+  return () => speakingListeners.delete(listener);
+}
+
 /** Pause and rewind any clip, and silence the browser voice. */
 function stopPlayback() {
+  setSpeaking(false);
   window.speechSynthesis?.cancel();
   if (!player) return;
   player.onended = null;
@@ -180,11 +198,15 @@ function fetchSpeech(body) {
 export function speak(text, { lang = "hi-IN", gender = "female" } = {}) {
   const mine = ++sequence;
   stopPlayback(); // never overlap or queue behind an older sentence
-  let settle;
+  let resolveDone;
   const done = new Promise((resolve) => {
-    settle = resolve;
+    resolveDone = resolve;
   });
   const stale = () => mine !== sequence;
+  const settle = (finished) => {
+    if (!stale()) setSpeaking(false); // a newer utterance owns the indicator otherwise
+    resolveDone(finished);
+  };
   const cancel = () => {
     if (!stale()) stopSpeaking();
     settle(false);
@@ -204,6 +226,7 @@ export function speak(text, { lang = "hi-IN", gender = "female" } = {}) {
         player.onpause = () => !player.ended && settle(false);
         await player.play();
         if (stale()) settle(false);
+        else if (!player.ended) setSpeaking(true);
         return undefined;
       }
     } catch {
@@ -226,6 +249,7 @@ export function speak(text, { lang = "hi-IN", gender = "female" } = {}) {
     utterance.onend = () => settle(!stale());
     utterance.onerror = () => settle(false);
     synth.speak(utterance);
+    setSpeaking(true);
     // Some browsers never fire onend; don't leave the hands-free flow waiting.
     const watchdog = () => {
       if (stale()) settle(false);

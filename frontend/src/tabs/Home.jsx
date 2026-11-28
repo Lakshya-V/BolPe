@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, errorText } from "../api.js";
 import CashSaleSheet from "../components/CashSaleSheet.jsx";
 import PresetDrawer from "../components/PresetDrawer.jsx";
+import SpeakingWave from "../components/SpeakingWave.jsx";
 import Icon from "../components/Icon.jsx";
 import UndoBanner from "../components/UndoBanner.jsx";
 import VoiceFlow from "../components/VoiceFlow.jsx";
@@ -13,6 +14,9 @@ import {
 } from "../voice.js";
 
 const CHIP_IDS = ["cash_sale", "duplicate_name", "payment"];
+const GENDER_LABEL = { female: "Female", male: "Male" };
+const LANGUAGE_LABEL = { auto: "Auto", "en-IN": "English", "hi-IN": "Hindi", "ta-IN": "Tamil" };
+const HIGHLIGHT_MS = 1300; // slightly longer than the 1.2 s fade
 const POPUP_STATUSES = new Set(["ready", "disambiguate", "new_customer", "needs_amount", "answer"]);
 
 export default function Home({
@@ -21,6 +25,8 @@ export default function Home({
 }) {
   const [summary, setSummary] = useState(null);
   const [recent, setRecent] = useState([]);
+  const [freshIds, setFreshIds] = useState(() => new Set()); // rows saved or undone just now
+  const seenIds = useRef(null); // null until the first load, which is never highlighted
   const [presets, setPresets] = useState([]);
   const [text, setText] = useState("");
   const [phase, setPhase] = useState("idle"); // idle | listening | processing
@@ -36,8 +42,22 @@ export default function Home({
 
   useEffect(() => {
     api("/api/analytics/summary").then(setSummary).catch(() => {});
-    api("/api/ledger?limit=12").then(setRecent).catch(() => {});
+    api("/api/ledger?limit=12").then((rows) => {
+      const seen = seenIds.current;
+      if (seen) {
+        const added = rows.filter((row) => !seen.has(row.id)).map((row) => row.id);
+        if (added.length) setFreshIds(new Set(added));
+      }
+      seenIds.current = new Set(rows.map((row) => row.id));
+      setRecent(rows);
+    }).catch(() => {});
   }, [refreshKey]);
+
+  useEffect(() => {
+    if (freshIds.size === 0) return undefined;
+    const timer = setTimeout(() => setFreshIds(new Set()), HIGHLIGHT_MS);
+    return () => clearTimeout(timer);
+  }, [freshIds]);
 
   useEffect(() => {
     api("/api/voice/presets").then(setPresets).catch(() => {});
@@ -71,6 +91,8 @@ export default function Home({
   }
 
   function handleResult(result, transcript) {
+    // Reload health so the next mic tap uses the browser's own speech recognition.
+    if (result.live_limit_reached) refresh();
     if (POPUP_STATUSES.has(result.status)) {
       setFlow({ result, transcript });
       if (result.stock_updates?.length) refresh();
@@ -204,72 +226,92 @@ export default function Home({
 
   return (
     <div className="home">
-      <header className="shop-head">
-        <div>
-          <h1>{settings?.shop_name ?? "BolPe Khata"}</h1>
-          <p>{settings?.owner_name ? `${settings.owner_name} · Khata` : "Khata"}</p>
-        </div>
-        {health?.mock_mode && <span className="demo-badge">Demo Voice Mode (No API Key Required)</span>}
-      </header>
-
-      <section className="summary-card" aria-label="Kul udhaar">
-        <small>Kul baaki udhaar</small>
-        <strong>{summary ? rupees(summary.total_outstanding_paise) : "…"}</strong>
-        <div className="summary-meta">
-          <span>{summary?.customers_with_dues ?? "–"} customers par baaki</span>
-          <span>Aaj: {rupees(summary?.today.credit_sales_paise ?? 0)} udhaar · {rupees(summary?.today.payments_paise ?? 0)} jama</span>
-          <span>Aaj ki cash bikri: {rupees(summary?.today.cash_sales_paise ?? 0)}</span>
-        </div>
-      </section>
-
-      {undo && <UndoBanner undo={undo} onUndo={undoGroup} onExpire={() => setUndo(null)} />}
-
-      <section className="mic-zone">
-        <button type="button" className={`mic-btn ${phase}`} onClick={toggleMic}
-          aria-label={phase === "listening" ? "Recording rokein" : "Bolkar entry likhiye"}>
-          <Icon name={phase === "listening" ? "stop" : "mic"} size={46} strokeWidth={2.2} />
-          <span className="mic-label">{phase === "listening" ? `${secondsLeft}s` : phase === "processing" ? "…" : "बोलिए / Speak"}</span>
-        </button>
-        <p className="mic-hint">
-          {phase === "listening" ? "Sun rahe hain… dobara dabakar rokiye" : `Max ${MAX_SECONDS} second · Hindi, Hinglish, Tamil`}
-        </p>
-        {phase === "listening" && (
-          <div className="timer-track" aria-hidden="true">
-            <span style={{ transform: `scaleX(${secondsLeft / MAX_SECONDS})` }} />
+      <section className="home-top" aria-label="Dukaan">
+        <header className="shop-head">
+          <div>
+            <h1>{settings?.shop_name ?? "BolPe Khata"}</h1>
+            <p>{settings?.owner_name ? `${settings.owner_name} · Khata` : "Khata"}</p>
           </div>
-        )}
+        </header>
+        <div className="status-row">
+          {health?.mock_mode && <span className="demo-badge">Demo Voice Mode (No API Key Required)</span>}
+          {health && !health.mock_mode && health.status === "ok" && (
+            <span className="demo-badge">
+              {health.live_limit_reached ? "Aaj ki live limit poori · built-in voice" : "Sarvam live voice"}
+            </span>
+          )}
+          <span className="voice-pill">
+            <SpeakingWave />
+            {settings ? `${GENDER_LABEL[settings.voice_gender]} · ${LANGUAGE_LABEL[settings.preferred_language]}` : "…"}
+          </span>
+        </div>
+
+        <div className="summary-card" aria-label="Kul udhaar">
+          <small>Kul baaki udhaar</small>
+          <strong>{summary ? rupees(summary.total_outstanding_paise) : "…"}</strong>
+          <div className="summary-meta">
+            <span>{summary?.customers_with_dues ?? "–"} customers par baaki</span>
+            <span>Aaj: {rupees(summary?.today.credit_sales_paise ?? 0)} udhaar · {rupees(summary?.today.payments_paise ?? 0)} jama</span>
+            <span>Aaj ki cash bikri: {rupees(summary?.today.cash_sales_paise ?? 0)}</span>
+          </div>
+        </div>
       </section>
 
-      <button type="button" className="btn outline wide cash-btn" disabled={phase !== "idle"}
-        onClick={() => setCashOpen(true)}>
-        + Cash Sale
-      </button>
+      {undo && <UndoBanner key={undo.groupId} undo={undo} onUndo={undoGroup} onExpire={() => setUndo(null)} />}
 
-      <div className="chips" role="list" aria-label="Example prompts">
-        {chips.map((preset) => (
-          <button key={preset.id} type="button" role="listitem" className="chip-btn"
-            disabled={phase !== "idle"} onClick={() => runPreset(preset)}>
-            {preset.text}
+      <section className="hero card" aria-label="Boliye ya likhiye">
+        <div className="mic-zone">
+          <button type="button" className={`mic-btn ${phase}`} onClick={toggleMic}
+            aria-label={phase === "listening" ? "Recording rokein" : "Bolkar entry likhiye"}>
+            <Icon name={phase === "listening" ? "stop" : "mic"} size={46} strokeWidth={2.2} />
+            <span className="mic-label">{phase === "listening" ? `${secondsLeft}s` : phase === "processing" ? "…" : "बोलिए / Speak"}</span>
           </button>
-        ))}
-      </div>
+          <p className="mic-hint">
+            {phase === "listening" ? "Sun rahe hain… dobara dabakar rokiye" : `Max ${MAX_SECONDS} second · Hindi, Hinglish, Tamil`}
+          </p>
+          {phase === "listening" && (
+            <div className="timer-track" aria-hidden="true">
+              <span style={{ transform: `scaleX(${secondsLeft / MAX_SECONDS})` }} />
+            </div>
+          )}
+        </div>
 
-      <form className="text-entry" onSubmit={(e) => { e.preventDefault(); submitText(text); }}>
-        <input ref={inputRef} value={text} onChange={(e) => setText(e.target.value)} maxLength={500}
-          placeholder="Ya likhiye: Ramesh ko 2 kilo cheeni" aria-label="Entry likhiye" />
-        <button type="submit" className="icon-btn send" disabled={!text.trim() || phase !== "idle"} aria-label="Bhejiye">
-          <Icon name="send" size={20} />
+        <div className="chips" role="list" aria-label="Example prompts">
+          {chips.map((preset) => (
+            <button key={preset.id} type="button" role="listitem" className="chip-btn"
+              disabled={phase !== "idle"} onClick={() => runPreset(preset)}>
+              {preset.text}
+            </button>
+          ))}
+        </div>
+
+        <form className="text-entry" onSubmit={(e) => { e.preventDefault(); submitText(text); }}>
+          <input ref={inputRef} value={text} onChange={(e) => setText(e.target.value)} maxLength={500}
+            placeholder="Ya likhiye: Ramesh ko 2 kilo cheeni" aria-label="Entry likhiye" />
+          <button type="submit" className="icon-btn send" disabled={!text.trim() || phase !== "idle"} aria-label="Bhejiye">
+            <Icon name="send" size={20} />
+          </button>
+        </form>
+
+        <button type="button" className="btn outline wide cash-btn" disabled={phase !== "idle"}
+          onClick={() => setCashOpen(true)}>
+          + Cash Sale
         </button>
-      </form>
 
-      <PresetDrawer presets={presets} disabled={phase !== "idle"} onRun={runPreset} onEdit={editPreset} />
+        <PresetDrawer presets={presets} disabled={phase !== "idle"} onRun={runPreset} onEdit={editPreset} />
+      </section>
 
-      <section className="recent">
-        <h2>Haal ki entries</h2>
+      <section className="recent card" aria-label="Haal ki entries">
+        <div className="section-head">
+          <h2>Haal ki entries</h2>
+          {recent.length > 0 && <small>{recent.length} nayi</small>}
+        </div>
         {recent.length === 0 && <p className="muted">Abhi koi entry nahi</p>}
         <ul className="feed">
           {recent.map((entry) => (
-            <li key={entry.id} className={entry.entry_type === "reversal" ? "reversed" : ""}>
+            <li key={entry.id}
+              className={[entry.entry_type === "reversal" && "reversed", freshIds.has(entry.id) && "fresh"]
+                .filter(Boolean).join(" ")}>
               <div>
                 <strong>{entry.customer_name}</strong>
                 <span>

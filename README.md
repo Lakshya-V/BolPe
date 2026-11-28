@@ -195,9 +195,25 @@ Everything is optional. To change a setting, copy `.env.example` to `.env`. Neve
 | `LLM_MODEL` | `sarvam-105b` | LLM model ID |
 | `OPENAI_API_KEY` | blank | Used when `LLM_PROVIDER=openai` |
 | `NEURAL_TTS_ENABLED` | `true` | Demo-mode `edge-tts` voices. `false` (or any value other than `true`, `1`, `yes`, `on`) uses the browser voice only |
+| `LIVE_API_DAILY_LIMIT` | `150` | Maximum Sarvam / OpenAI requests per day (IST) in live mode. `0` = unlimited; blank or invalid values mean 150 |
 | `DATABASE_PATH` | `/app/data/bolpe.db` in Docker, `./data/bolpe.db` locally | SQLite file. In Docker, keep it inside `/app/data` or the data will not persist |
 
 Live mode caps each upstream call at 2.5 seconds and falls back to browser speech or text input on failure.
+
+### Live API daily limit
+
+`LIVE_API_DAILY_LIMIT` guards against unexpected cost. It counts **each request**, not each spoken command: one command can use up to three (speech-to-text, an LLM step and text-to-speech). Requests that fail or time out also count. The count is saved in the database, so restarting does not reset it, and neither does Fresh Shop Reset. It starts again at midnight IST. (Deleting the database, for example with `docker compose down -v`, also deletes the count.)
+
+When the limit is reached, the app keeps working with built-in features:
+
+- **Understanding commands:** the built-in parser, with no LLM rewrite.
+- **Business answers:** the template built from your own figures.
+- **Listening:** the browser's speech recognition, or typing. The first mic tap after the limit may ask you to tap again.
+- **Speaking:** the `edge-tts` voice, or the browser voice if `NEURAL_TTS_ENABLED=false`.
+
+> **Privacy:** after the limit, spoken text that would have gone to Sarvam goes to **Microsoft** through `edge-tts`. Set `NEURAL_TTS_ENABLED=false` to prevent that.
+
+The server logs one warning on the day the limit is reached, without keys or customer data. This is a limit on requests, not a spending limit, so also set budget controls with your AI provider.
 
 ## 6. Security
 

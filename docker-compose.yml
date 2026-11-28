@@ -14,6 +14,8 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       # false = never send spoken text to Microsoft's edge-tts service (browser voice only)
       NEURAL_TTS_ENABLED: ${NEURAL_TTS_ENABLED:-true}
+      # Paid Sarvam/OpenAI calls per day (IST) before falling back to built-in features; 0 = unlimited
+      LIVE_API_DAILY_LIMIT: ${LIVE_API_DAILY_LIMIT:-150}
       DATABASE_PATH: /app/data/bolpe.db
     volumes:
       - bolpe-data:/app/data

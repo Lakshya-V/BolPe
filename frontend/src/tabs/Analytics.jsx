@@ -20,7 +20,8 @@ export default function Analytics({ refreshKey, notify }) {
   if (!data) return <p className="muted pad">Load ho raha hai…</p>;
 
   const win = data[windowId];
-  const flowMax = Math.max(win.credit_sales_paise, win.payments_paise, 1);
+  const flowMax = Math.max(win.cash_sales_paise, win.credit_sales_paise, win.payments_paise, 1);
+  const periodLabel = WINDOWS.find((w) => w.id === windowId).label;
   const aging = data.aging;
   const agingTotal = aging["0_7_days"] + aging["8_30_days"] + aging["30_plus_days"] || 1;
   const margin = data.margin_on_sales;
@@ -34,36 +35,41 @@ export default function Analytics({ refreshKey, notify }) {
         <p className="muted">Dukaan ka hisaab</p>
       </header>
 
-      <div className="stat-row">
+      <div className="seg period-bar" role="tablist" aria-label="Samay">
+        {WINDOWS.map((w) => (
+          <button key={w.id} type="button" role="tab" aria-selected={w.id === windowId}
+            className={w.id === windowId ? "on" : ""} onClick={() => setWindowId(w.id)}>{w.label}</button>
+        ))}
+      </div>
+
+      {/* Each tile names its own period: the selector above changes only sales and recovery. */}
+      <div className="stat-row kpi-grid">
+        <div className="stat total-card">
+          <small>Total Sales · {periodLabel}</small>
+          <b>{rupees(win.total_sales_paise)}</b>
+          <span>Cash + udhaar bikri</span>
+        </div>
+        <div className="stat margin-card">
+          <small>{margin.label} · {margin.period_days} din</small>
+          <b className="in">{rupees(margin.margin_paise)}</b>
+          <span>{rupees(margin.costed_sales_paise)} bikri par{marginPct !== null ? ` · ${marginPct}%` : ""}</span>
+        </div>
         <div className="stat">
-          <small>Kul baaki</small>
+          <small>Kul baaki · abhi</small>
           <b className="out">{rupees(data.total_outstanding_paise)}</b>
           <span>{data.customers_with_dues} customers</span>
         </div>
         <div className="stat">
-          <small>Advance jama</small>
+          <small>Advance jama · abhi</small>
           <b className="in">{rupees(data.total_advance_paise)}</b>
           <span>{data.active_customers} active</span>
         </div>
       </div>
-
-      <section className="card total-card">
-        <h2>Total Sales · {WINDOWS.find((w) => w.id === windowId).label}</h2>
-        <strong>{rupees(win.total_sales_paise)}</strong>
-        <Meter label="Cash bikri" value={win.cash_sales_paise} max={Math.max(win.total_sales_paise, 1)} tone="in" />
-        <Meter label="Udhaar bikri" value={win.credit_sales_paise} max={Math.max(win.total_sales_paise, 1)} tone="green" />
-      </section>
+      <p className="kpi-note">{margin.note}</p>
 
       <section className="card">
-        <div className="card-head">
-          <h2>Udhaar vs Vasooli</h2>
-          <div className="seg" role="tablist" aria-label="Samay">
-            {WINDOWS.map((w) => (
-              <button key={w.id} type="button" role="tab" aria-selected={w.id === windowId}
-                className={w.id === windowId ? "on" : ""} onClick={() => setWindowId(w.id)}>{w.label}</button>
-            ))}
-          </div>
-        </div>
+        <h2>Bikri &amp; Vasooli · {periodLabel}</h2>
+        <Meter label="Cash bikri" value={win.cash_sales_paise} max={flowMax} tone="green" />
         <Meter label="Udhaar diya (Credit)" value={win.credit_sales_paise} max={flowMax} tone="out" />
         <Meter label="Vasooli (Recovery)" value={win.payments_paise} max={flowMax} tone="in" />
         <p className="muted small">
@@ -71,16 +77,6 @@ export default function Analytics({ refreshKey, notify }) {
             ? `Recovery ratio ${Math.round((win.payments_paise / win.credit_sales_paise) * 100)}%`
             : "Is samay mein koi udhaar nahi"}
         </p>
-      </section>
-
-      <section className="card margin-card">
-        <h2>{margin.label}</h2>
-        <strong>{rupees(margin.margin_paise)}</strong>
-        <p className="muted small">
-          Pichhle {margin.period_days} din · {rupees(margin.costed_sales_paise)} bikri par
-          {marginPct !== null ? ` · ${marginPct}%` : ""}
-        </p>
-        <p className="note">{margin.note}</p>
       </section>
 
       <section className="card">

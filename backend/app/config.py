@@ -11,6 +11,15 @@ def _as_bool(value: str | None, default: bool) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _as_limit(value: str | None, default: int) -> int:
+    """A whole number >= 0. Blank, negative or garbled values keep the safe default."""
+    try:
+        number = int((value or "").strip())
+    except ValueError:
+        return default
+    return number if number >= 0 else default
+
+
 MOCK_MODE = _as_bool(os.getenv("MOCK_MODE"), True)
 SARVAM_API_KEY = os.getenv("SARVAM_API_KEY", "").strip()
 SARVAM_STT_MODEL = os.getenv("SARVAM_STT_MODEL", "saaras:v3").strip()
@@ -22,3 +31,5 @@ DATABASE_PATH = os.getenv("DATABASE_PATH", "").strip() or "./data/bolpe.db"
 # Demo-mode neural voices send spoken text to Microsoft (see app/neural_tts.py). Any value other
 # than a clear "yes" turns them off, so a typo can never send data out by accident.
 NEURAL_TTS_ENABLED = _as_bool(os.getenv("NEURAL_TTS_ENABLED"), True)
+# Paid Sarvam / OpenAI requests allowed per IST day (see app/api_usage.py). 0 = unlimited.
+LIVE_API_DAILY_LIMIT = _as_limit(os.getenv("LIVE_API_DAILY_LIMIT"), 150)

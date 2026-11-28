@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, errorText } from "../api.js";
 import Icon from "../components/Icon.jsx";
 import Sheet from "../components/Sheet.jsx";
+import SpeakingWave from "../components/SpeakingWave.jsx";
 import { exportCsv } from "../exportCsv.js";
 import { rupees } from "../format.js";
 import { speak } from "../voice.js";
@@ -130,8 +131,8 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
         <p className="muted">{settings?.shop_name}</p>
       </header>
 
-      <section className="card">
-        <h2>Dukaan</h2>
+      <section className="card settings-group" aria-label="Dukaan Profile">
+        <h2>Dukaan Profile</h2>
         <form className="form profile-form" onSubmit={saveProfile}>
           <label className="field">
             <span>Dukaan ka naam</span>
@@ -150,8 +151,11 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
         </dl>
       </section>
 
-      <section className="card">
-        <h2>Voice &amp; Language</h2>
+      <section className="card settings-group" aria-label="Voice and Language">
+        <div className="section-head">
+          <h2>Voice &amp; Language</h2>
+          <SpeakingWave />
+        </div>
         <div className="seg seg-wide" role="radiogroup" aria-label="Awaaz">
           {GENDERS.map((g) => (
             <button key={g.id} type="button" role="radio" aria-checked={settings?.voice_gender === g.id}
@@ -172,71 +176,79 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
         </p>
       </section>
 
-      <section className="card">
-        <div className="row-between">
-          <div>
-            <h2>Shop PIN</h2>
-            <p className="pin-mask" aria-label="PIN chhupa hua hai">••••</p>
+      <section className="card settings-group" aria-label="UPI and Security">
+        <h2>UPI &amp; Security</h2>
+
+        <div className="setting-block">
+          <h3>UPI ID</h3>
+          <div className="input-row">
+            <input value={upi} onChange={(e) => setUpi(e.target.value)} placeholder="dukaan@upi" aria-label="UPI ID" />
+            <button type="button" className="btn primary" onClick={saveUpi} disabled={upi.trim() === (savedUpi ?? "")}>
+              Save
+            </button>
           </div>
-          <button type="button" className="btn outline" onClick={startPinChange}>
-            <Icon name="lock" size={16} /> PIN badlein
+          {qr && (
+            <figure className="qr">
+              <img src={qr} alt={`UPI QR for ${savedUpi}`} width="200" height="200" />
+              <figcaption>{savedUpi} · scan karke payment</figcaption>
+            </figure>
+          )}
+        </div>
+
+        <div className="setting-block">
+          <div className="row-between">
+            <div>
+              <h3>Shop PIN</h3>
+              <p className="pin-mask" aria-label="PIN chhupa hua hai">••••</p>
+            </div>
+            <button type="button" className="btn outline" onClick={startPinChange}>
+              <Icon name="lock" size={16} /> PIN badlein
+            </button>
+          </div>
+          <p className="muted small">Export, dukaan ka naam ya UPI badalna aur customer hatana PIN ke bina nahi hoga.</p>
+        </div>
+      </section>
+
+      <section className="card settings-group" aria-label="Data and Reset">
+        <h2>Data &amp; Reset</h2>
+
+        <div className="setting-block">
+          <h3>Backup</h3>
+          <button type="button" className="btn outline wide" onClick={downloadCsv}>
+            <Icon name="download" size={18} /> CSV backup download
           </button>
         </div>
-        <p className="muted small">Export, dukaan ka naam ya UPI badalna aur customer hatana PIN ke bina nahi hoga.</p>
-      </section>
 
-      <section className="card">
-        <h2>UPI ID</h2>
-        <div className="input-row">
-          <input value={upi} onChange={(e) => setUpi(e.target.value)} placeholder="dukaan@upi" aria-label="UPI ID" />
-          <button type="button" className="btn primary" onClick={saveUpi} disabled={upi.trim() === (savedUpi ?? "")}>
-            Save
+        <div className="setting-block">
+          <h3>Customer hatayein</h3>
+          <p className="muted small">Naam aur phone mita diye jaate hain; ledger history surakshit rehti hai.</p>
+          <select value={deleteId} onChange={(e) => { setDeleteId(e.target.value); setAckBalance(false); }}
+            aria-label="Customer chuniye">
+            <option value="">Customer chuniye…</option>
+            {customers.map((c) => <option key={c.id} value={c.id}>{c.label} · {rupees(c.balance_paise)}</option>)}
+          </select>
+          {target && target.balance_paise !== 0 && (
+            <div className="warn-box">
+              <p>{target.name} ka balance {rupees(target.balance_paise)} abhi baaki hai.</p>
+              <label className="check">
+                <input type="checkbox" checked={ackBalance} onChange={(e) => setAckBalance(e.target.checked)} />
+                Haan, baaki ke saath anonymize karein
+              </label>
+            </div>
+          )}
+          <button type="button" className="btn danger" onClick={anonymize}
+            disabled={!target || (target.balance_paise !== 0 && !ackBalance)}>
+            Anonymize customer
           </button>
         </div>
-        {qr && (
-          <figure className="qr">
-            <img src={qr} alt={`UPI QR for ${savedUpi}`} width="200" height="200" />
-            <figcaption>{savedUpi} · scan karke payment</figcaption>
-          </figure>
-        )}
-      </section>
 
-      <section className="card">
-        <h2>Customer hatayein</h2>
-        <p className="muted small">Naam aur phone mita diye jaate hain; ledger history surakshit rehti hai.</p>
-        <select value={deleteId} onChange={(e) => { setDeleteId(e.target.value); setAckBalance(false); }}
-          aria-label="Customer chuniye">
-          <option value="">Customer chuniye…</option>
-          {customers.map((c) => <option key={c.id} value={c.id}>{c.label} · {rupees(c.balance_paise)}</option>)}
-        </select>
-        {target && target.balance_paise !== 0 && (
-          <div className="warn-box">
-            <p>{target.name} ka balance {rupees(target.balance_paise)} abhi baaki hai.</p>
-            <label className="check">
-              <input type="checkbox" checked={ackBalance} onChange={(e) => setAckBalance(e.target.checked)} />
-              Haan, baaki ke saath anonymize karein
-            </label>
-          </div>
-        )}
-        <button type="button" className="btn danger" onClick={anonymize}
-          disabled={!target || (target.balance_paise !== 0 && !ackBalance)}>
-          Anonymize customer
-        </button>
-      </section>
-
-      <section className="card">
-        <h2>Backup</h2>
-        <button type="button" className="btn outline wide" onClick={downloadCsv}>
-          <Icon name="download" size={18} /> CSV backup download
-        </button>
-      </section>
-
-      <section className="card danger-zone">
-        <h2>Nayi dukaan shuru karein</h2>
-        <p className="muted small">Demo data hata kar khaali khata. Yeh wapas nahi ho sakta.</p>
-        <button type="button" className="btn danger wide" onClick={() => setResetOpen(true)}>
-          Fresh Shop Reset
-        </button>
+        <div className="setting-block danger-zone">
+          <h3>Nayi dukaan shuru karein</h3>
+          <p className="muted small">Demo data hata kar khaali khata. Yeh wapas nahi ho sakta.</p>
+          <button type="button" className="btn danger wide" onClick={() => setResetOpen(true)}>
+            Fresh Shop Reset
+          </button>
+        </div>
       </section>
 
       {resetOpen && (
