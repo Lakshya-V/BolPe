@@ -1,5 +1,6 @@
 """Phase 1 golden tests. Every test boots a fresh seeded SQLite DB in MOCK_MODE with no keys."""
 
+import sqlite3
 from datetime import timedelta
 
 import pytest
@@ -338,7 +339,7 @@ def test_whatsapp_reminder_link_and_queries(client):
     gupta = customer_by_name(client, "Ramesh Gupta")
     yadav = customer_by_name(client, "Ramesh Yadav")
     reminder = client.get(f"/api/customers/{gupta['id']}/reminder").json()
-    assert reminder["wa_link"].startswith("https://wa.me/919876543210?text=")
+    assert reminder["wa_link"].startswith("https://wa.me/919000000001?text=")
     assert "%E2%82%B91%2C315" in reminder["wa_link"]  # ₹1,315 URL-encoded
     assert client.get(f"/api/customers/{yadav['id']}/reminder").status_code == 409  # no phone
 
@@ -681,7 +682,7 @@ def test_live_tts_payload_success_and_fallback(client, live, caplog):
     request = live["requests"][0]
     assert str(request.url) == "https://api.sarvam.ai/text-to-speech"
     assert request.headers["api-subscription-key"] == FAKE_KEY
-    assert json.loads(request.content) == {"text": text, "language_code": "hi-IN", "model": "bulbul:v3"}
+    assert json.loads(request.content) == {"text": text, "language_code": "hi-IN", "model": "bulbul:v3", "speaker": "priya"}
 
     live["handler"] = lambda request: httpx.Response(503)
     assert client.post("/api/voice/speak", json={"text": text}).json()["fallback"] == "browser"
@@ -856,7 +857,7 @@ def test_reminder_intent_survives_disambiguation(client, db):
     body = picked.json()
     assert (body["intent"], body["status"]) == ("send_reminder", "answer")
     assert body["customer"]["id"] == gupta["id"]
-    assert body["reminder"]["wa_link"].startswith("https://wa.me/919876543210?text=")
+    assert body["reminder"]["wa_link"].startswith("https://wa.me/919000000001?text=")
     preview = client.get(f"/api/customers/{gupta['id']}/reminder").json()
     assert body["reminder"]["wa_link"] == preview["wa_link"]
 
@@ -874,3 +875,387 @@ def test_reminder_resolve_handles_no_phone_and_rejects_bad_choices(client):
     outsider = customer_by_name(client, "Priya Nair")
     for bad in ({"customer_id": outsider["id"]}, {"create_customer": True}, {}):
         assert client.post("/api/voice/resolve", json={"idempotency_key": key, **bad}).status_code == 422
+
+
+# ---------------------------------------------------------------- Improvement Phase 1: voice-first
+
+
+def settings_of(client):
+    body = client.get("/api/settings").json()
+    return body["voice_gender"], body["preferred_language"]
+
+
+def summary(client):
+    return client.get("/api/analytics/summary").json()
+
+
+def balances(client):
+    return {c["id"]: c["balance_paise"] for c in client.get("/api/customers").json()}
+
+
+# ---- safe seed phone numbers
+
+def test_seed_phones_use_only_the_fictional_test_series(client, db):
+    phones = {c["name"]: c["phone"] for c in client.get("/api/customers").json()}
+    assert phones.pop("Ramesh Yadav") is None
+    assert len(phones) == 11
+    allowed = {f"9190000000{n:02d}" for n in range(1, 13)}
+    assert set(phones.values()) <= allowed and len(set(phones.values())) == 11
+    assert phones["Ramesh Gupta"] == "919000000001"
+    assert phones["Anjali Verma"] == "919000000012"
+    link = client.get(f"/api/customers/{customer_by_name(client, 'Ramesh Gupta')['id']}/reminder").json()["wa_link"]
+    assert link.startswith("https://wa.me/919000000001?text=")
+
+
+# ---- cash sales
+
+@pytest.mark.parametrize("utterance,item,quantity_milli,total", [
+    ("Cash mein 2 kilo cheeni biki", "Cheeni", 2_000, 9_000),
+    ("Sold 3 litre milk cash", "Milk", 3_000, 18_000),
+    ("Cash sale 150", None, None, 15_000),
+    ("Nakad 1 kilo atta becha", "Atta", 1_000, 4_000),
+    ("कैश में 2 किलो चीनी बिकी", "Cheeni", 2_000, 9_000),
+    ("Cash mein 2 kilo cheeni biki, 90 rupaye mile", "Cheeni", 2_000, 9_000),
+])
+def test_cash_sale_commands_preview_without_a_customer(client, utterance, item, quantity_milli, total):
+    result = process(client, utterance)
+    assert (result["intent"], result["status"]) == ("cash_sale", "ready"), result
+    assert result["customer"] is None and result["projected_balance_paise"] is None
+    assert result["totals"] == {"credit_sale_paise": 0, "payment_paise": 0, "cash_sale_paise": total}
+    assert result["prompt"].startswith("Cash Sale — No Udhaar") and result["prompt"].endswith("Confirm karein?")
+    assert [(l["item_name"], l["quantity_milli"]) for l in result["lines"]] == [(item, quantity_milli)]
+
+
+@pytest.mark.parametrize("utterance,intent", [
+    ("Ramesh Gupta ne 500 cash diye", "payment_received"),
+    ("Ramesh Gupta se 500 cash mile", "payment_received"),
+    ("Priya Nair paid 300 cash", "payment_received"),
+    ("Ramesh Gupta ka 500 cash jama", "payment_received"),
+    ("Arjun ko 200 cash udhaar", "credit_sale"),
+    ("500 cash diye", "payment_received"),
+    ("aaj ki cash bikri kitni hui", "summary_query"),
+])
+def test_cash_wording_never_hides_a_khata_entry(client, db, utterance, intent):
+    customers, items = catalogs(db)
+    assert voice_pipeline.parse_utterance(utterance, customers, items).intent == intent
+
+
+def test_cash_sale_rollups_update_without_touching_balances(client, db):
+    before_balances, before = balances(client), summary(client)
+    hero_before = {i["name"]: i for i in before["top_items"]}
+    key = process(client, "Cash mein 20 kilo cheeni biki")["idempotency_key"]
+    saved = client.post("/api/ledger/commit", json={"idempotency_key": key}).json()
+    assert saved["customer"] is None and saved["balance_paise"] is None
+    assert [(e["entry_type"], e["amount_paise"], e["customer_id"]) for e in saved["entries"]] == [
+        ("cash_sale", 90_000, None)]
+
+    after = summary(client)
+    assert balances(client) == before_balances
+    assert after["total_outstanding_paise"] == before["total_outstanding_paise"]
+    assert after["aging"] == before["aging"]
+    for window in ("today", "last_7_days", "last_30_days"):
+        assert after[window]["cash_sales_paise"] == before[window]["cash_sales_paise"] + 90_000
+        assert after[window]["total_sales_paise"] == before[window]["total_sales_paise"] + 90_000
+        assert after[window]["credit_sales_paise"] == before[window]["credit_sales_paise"]
+        assert after[window]["payments_paise"] == before[window]["payments_paise"]
+    # Margin on Sales: 20 kg x (45 - 40) = 100 rupees more.
+    margin = after["margin_on_sales"]["margin_paise"] - before["margin_on_sales"]["margin_paise"]
+    assert margin == 10_000
+    top = after["top_items"][0]
+    assert top["name"] == "Cheeni"
+    assert top["sales_paise"] == hero_before["Cheeni"]["sales_paise"] + 90_000
+    assert top["quantity_milli"] == hero_before["Cheeni"]["quantity_milli"] + 20_000
+    assert_ledger_consistent(db)
+
+    # Still visible in the feed and in the CSV backup.
+    feed = client.get("/api/ledger?limit=1").json()[0]
+    assert (feed["customer_name"], feed["entry_type"]) == ("Cash Sale", "cash_sale")
+    csv_text = client.get("/api/export/csv", headers=PIN).text
+    assert "Cash Sale,cash_sale,900.00,Cheeni,20000" in csv_text
+
+
+def test_cash_sale_undo_restores_every_rollup(client, db):
+    before = summary(client)
+    key = process(client, "Sold 3 litre milk cash")["idempotency_key"]
+    group = client.post("/api/ledger/commit", json={"idempotency_key": key}).json()["group_id"]
+    assert client.post("/api/ledger/commit", json={"idempotency_key": key}).json()["replayed"] is True
+    undone = client.post(f"/api/ledger/undo/{group}")
+    assert undone.status_code == 200
+    assert undone.json()["customer"] is None
+    assert summary(client) == before
+    assert client.post(f"/api/ledger/undo/{group}").status_code == 409
+    assert_ledger_consistent(db)
+
+
+def test_spoken_summary_includes_cash_sales(client):
+    key = process(client, "Cash sale 150")["idempotency_key"]
+    client.post("/api/ledger/commit", json={"idempotency_key": key})
+    answer = process(client, "aaj ki bikri kitni hui")["answer"]
+    assert "Cash bikri ₹150, kul bikri ₹150." in answer
+
+
+def test_manual_cash_sale_fallback(client, db):
+    items = {i["name"]: i["id"] for i in client.get("/api/items").json()}
+    draft = client.post("/api/ledger/cash-draft", json={"item_id": items["Cheeni"], "quantity_milli": 500}).json()
+    assert (draft["intent"], draft["status"], draft["totals"]["cash_sale_paise"]) == ("cash_sale", "ready", 2_250)
+    assert draft["speech_text"]
+    assert client.post("/api/ledger/commit", json={"idempotency_key": draft["idempotency_key"]}).status_code == 200
+    amount_only = client.post("/api/ledger/cash-draft", json={"amount_paise": 5_000}).json()
+    assert amount_only["status"] == "ready"
+    oil = client.post("/api/ledger/cash-draft", json={"item_id": items["Sunflower Oil"]}).json()
+    assert oil["status"] == "needs_amount"
+    resolved = client.post("/api/voice/resolve", json={
+        "idempotency_key": oil["idempotency_key"], "amounts": {"0": 22_000}}).json()
+    assert resolved["status"] == "ready"
+    for bad in ({}, {"quantity_milli": 5}, {"amount_paise": -1}, {"item_id": items["Atta"], "quantity_milli": 0}):
+        assert client.post("/api/ledger/cash-draft", json=bad).status_code == 422
+    assert client.post("/api/ledger/cash-draft", json={"item_id": 999}).status_code == 404
+    gupta = customer_by_name(client, "Ramesh Gupta")
+    assert client.post("/api/voice/resolve", json={
+        "idempotency_key": amount_only["idempotency_key"], "customer_id": gupta["id"]}).status_code == 422
+    assert_ledger_consistent(db)
+
+
+def test_cash_sale_is_protected_by_the_rate_lock(client):
+    key = process(client, "Cash mein 1 kilo atta biki")["idempotency_key"]
+    set_rate(client, "Atta", 9_900)
+    refused = client.post("/api/ledger/commit", json={"idempotency_key": key})
+    assert refused.status_code == 409 and refused.json()["detail"] == RATE_CHANGED
+
+
+@pytest.mark.parametrize("entry_type,amount,customer", [
+    ("cash_sale", 100, 1), ("cash_sale", -100, None), ("credit_sale", 100, None), ("payment_received", -100, None),
+])
+def test_schema_rejects_malformed_entries(client, db, entry_type, amount, customer):
+    with db() as conn, pytest.raises(sqlite3.IntegrityError):
+        conn.execute("""INSERT INTO ledger_entries (shop_id, customer_id, group_id, entry_type, amount_paise, created_at)
+                        VALUES (1, ?, 'x', ?, ?, '2026-01-01T00:00:00+00:00')""", (customer, entry_type, amount))
+
+
+def test_old_database_migrates_without_losing_history(tmp_path, monkeypatch):
+    """A database from the previous build (NOT NULL customer, no cash columns) upgrades in place."""
+    from app import config, database, limits
+
+    path = tmp_path / "old.db"
+    monkeypatch.setattr(config, "DATABASE_PATH", str(path))
+    monkeypatch.setattr(limits, "BCRYPT_ROUNDS", 4)
+    old_ledger = (
+        database.LEDGER_TABLE.format(name="ledger_entries")
+        .replace("customer_id INTEGER REFERENCES customers(id)",
+                 "customer_id INTEGER NOT NULL REFERENCES customers(id)")
+        .replace("'payment_received', 'cash_sale', 'reversal'", "'payment_received', 'reversal'")
+        .replace("""        OR (entry_type = 'cash_sale' AND amount_paise > 0 AND reversal_of_id IS NULL
+            AND customer_id IS NULL)
+""", "")
+    )
+    assert "'cash_sale'" not in old_ledger
+    old_schema = database.SCHEMA
+    for column in ("voice_gender TEXT NOT NULL DEFAULT 'female' CHECK (voice_gender IN ('female', 'male')),",
+                   "preferred_language TEXT NOT NULL DEFAULT 'auto'\n"
+                   "        CHECK (preferred_language IN ('auto', 'en-IN', 'hi-IN', 'ta-IN')),",
+                   "cash_sales_paise INTEGER NOT NULL DEFAULT 0,"):
+        assert column in old_schema
+        old_schema = old_schema.replace(column, "")
+
+    raw = sqlite3.connect(path)
+    raw.executescript(old_schema + old_ledger + ";")
+    stamp = "2026-01-01T00:00:00+00:00"
+    raw.execute("INSERT INTO shops (id, name, owner_name, pin_hash, created_at) VALUES (1, 'S', 'O', 'h', ?)", (stamp,))
+    raw.execute("INSERT INTO customers (id, shop_id, name, balance_paise, created_at, updated_at) "
+                "VALUES (7, 1, 'Old Customer', 500, ?, ?)", (stamp, stamp))
+    rows = [(1, "g1", "credit_sale", 800, None), (2, "g2", "payment_received", -300, None),
+            (3, "g3", "credit_sale", 100, None), (4, "g4", "reversal", -100, 3)]
+    for row_id, group, kind, amount, reversal_of in rows:
+        raw.execute("INSERT INTO ledger_entries (id, shop_id, customer_id, group_id, entry_type, amount_paise, "
+                    "reversal_of_id, created_at) VALUES (?, 1, 7, ?, ?, ?, ?, ?)",
+                    (row_id, group, kind, amount, reversal_of, stamp))
+    raw.commit()
+    raw.close()
+
+    database.initialize_db()
+    database.initialize_db()  # idempotent
+
+    with database.connect() as conn:
+        kept = [tuple(r) for r in conn.execute(
+            "SELECT id, group_id, entry_type, amount_paise, reversal_of_id FROM ledger_entries ORDER BY id")]
+        assert kept == rows
+        assert ledger_store.balance_mismatches(conn, 1) == []
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        shop = conn.execute("SELECT voice_gender, preferred_language FROM shops").fetchone()
+        assert tuple(shop) == ("female", "auto")
+        with database.write_tx(conn):
+            ledger_store.insert_group(conn, 1, None, [{"entry_type": "cash_sale", "amount_paise": 250}],
+                                      timeutil.now_utc())
+        names = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE tbl_name = 'ledger_entries'")}
+        assert {"ledger_customer", "ledger_group"} <= names
+        with pytest.raises(sqlite3.IntegrityError):  # self-referencing FK survived the rename
+            conn.execute("INSERT INTO ledger_entries (shop_id, customer_id, group_id, entry_type, amount_paise, "
+                         "reversal_of_id, created_at) VALUES (1, 7, 'z', 'reversal', -1, 999, ?)", (stamp,))
+
+
+# ---- voice gender & language
+
+def test_voice_settings_defaults_and_patch(client):
+    assert settings_of(client) == ("female", "auto")
+    assert client.patch("/api/settings/voice", json={"voice_gender": "male"}).json() == {
+        "voice_gender": "male", "preferred_language": "auto"}
+    assert client.patch("/api/settings/voice", json={"preferred_language": "ta-IN"}).status_code == 200
+    assert settings_of(client) == ("male", "ta-IN")
+    for bad in ({}, {"voice_gender": "robot"}, {"preferred_language": "fr-FR"}, {"pin": "0000"},
+                {"voice_gender": "male", "pin_hash": "x"}):
+        assert client.patch("/api/settings/voice", json=bad).status_code == 422
+    assert settings_of(client) == ("male", "ta-IN")
+
+
+@pytest.mark.parametrize("utterance,language", [
+    ("Sold 3 litre milk cash", "en-IN"),
+    ("Cash sale 150", "en-IN"),
+    ("Cash mein 2 kilo cheeni biki", "hi-IN"),
+    ("Mahesh ko dedh kilo atta likh do", "hi-IN"),
+    ("रमेश गुप्ता ने ५०० रुपये जमा किए", "hi-IN"),
+    ("கார்த்திக் இரண்டு கிலோ சர்க்கரை", "ta-IN"),
+])
+def test_auto_reply_language_follows_input(client, utterance, language):
+    result = process(client, utterance)
+    assert (result["reply_language"], result["voice_gender"]) == (language, "female")
+
+
+def test_preferred_language_and_gender_override_detection(client):
+    client.patch("/api/settings/voice", json={"preferred_language": "en-IN", "voice_gender": "male"})
+    result = process(client, "Karthik ko 1 kilo atta likh do")
+    assert (result["reply_language"], result["voice_gender"]) == ("en-IN", "male")
+    assert result["speech_text"] == "Karthik Raman: 1 kg Atta, 40 rupees on credit. Please confirm."
+    assert result["prompt"].endswith("Confirm karein?")  # on-screen text is unchanged
+    client.patch("/api/settings/voice", json={"preferred_language": "hi-IN"})
+    hindi = process(client, "Sold 1 litre milk cash")
+    assert hindi["reply_language"] == "hi-IN"
+    assert "60 rupaye" in hindi["speech_text"] and "₹" not in hindi["speech_text"]
+    assert hindi["speech_text"].endswith("Confirm karein?")
+
+
+def test_resolve_keeps_reply_language(client):
+    first = process(client, "Ramesh ko 1 kilo cheeni likh do")
+    gupta = customer_by_name(client, "Ramesh Gupta")
+    ready = client.post("/api/voice/resolve", json={
+        "idempotency_key": first["idempotency_key"], "customer_id": gupta["id"]}).json()
+    assert (ready["status"], ready["reply_language"], ready["voice_gender"]) == ("ready", "hi-IN", "female")
+    assert ready["speech_text"]
+
+
+def test_english_speech_covers_edge_statuses(client):
+    client.patch("/api/settings/voice", json={"preferred_language": "en-IN"})
+    expected = {
+        "Ramesh ko aadha kilo toor dal likh do": "Which one: Ramesh Gupta (B-12) or Ramesh Yadav (doodh)?",
+        "Mahesh ko dedh kilo atta likh do": "Mahesh is not in your list. Add as a new customer?",
+        "Priya Nair ko 1 litre sunflower oil": "There is no saved rate for Sunflower Oil. How many rupees?",
+        "Ramesh Gupta ka kitna baaki hai": "Ramesh Gupta has 1,315 rupees due.",
+    }
+    for utterance, speech in expected.items():
+        assert process(client, utterance)["speech_text"] == speech
+    advance = process(client, "Ramesh Yadav ne 800 rupaye diye")["speech_text"]
+    assert "advance balance of 200 rupees" in advance and advance.endswith("Please confirm.")
+
+
+@pytest.mark.parametrize("gender,speaker", [("female", "priya"), ("male", "shubh")])
+def test_live_tts_maps_gender_to_sarvam_speaker(client, live, gender, speaker):
+    client.patch("/api/settings/voice", json={"voice_gender": gender})
+    live["handler"] = lambda request: httpx.Response(200, json={"audios": ["UklGRg=="]})
+    assert client.post("/api/voice/speak", json={"text": "Namaste", "language": "ta-IN"}).status_code == 200
+    body = json.loads(live["requests"][-1].content)
+    assert (body["speaker"], body["language_code"], body["model"]) == (speaker, "ta-IN", "bulbul:v3")
+    other = "male" if gender == "female" else "female"
+    client.post("/api/voice/speak", json={"text": "Hello", "language": "en-IN", "voice_gender": other})
+    assert json.loads(live["requests"][-1].content)["speaker"] == {"male": "shubh", "female": "priya"}[other]
+
+
+# ---- hands-free confirmation replies
+
+@pytest.mark.parametrize("reply,decision", [
+    ("haan", "confirm"), ("yes", "confirm"), ("likho", "confirm"), ("haan ji likh do", "confirm"),
+    ("हाँ", "confirm"), ("लिखो", "confirm"), ("ஆமா", "confirm"),
+    ("nahi", "cancel"), ("cancel", "cancel"), ("नहीं", "cancel"), ("mat likho", "cancel"),
+    ("do not save", "cancel"), ("வேண்டாம்", "cancel"),
+    ("haan nahi", "unclear"), ("nahi 5 kilo", "unclear"), ("confirm karein", "unclear"),
+    ("Ramesh ko 500", "unclear"), ("kar do", "unclear"), ("do kilo", "unclear"),
+])
+def test_confirm_reply_classification(client, db, reply, decision):
+    with db() as conn:
+        drafts_before = conn.execute("SELECT COUNT(*) FROM pending_entries").fetchone()[0]
+    assert client.post("/api/voice/confirm-reply", json={"text": reply}).json() == {"decision": decision}
+    with db() as conn:  # classification never creates drafts or entries
+        assert conn.execute("SELECT COUNT(*) FROM pending_entries").fetchone()[0] == drafts_before
+
+
+# ---- voice navigation & settings
+
+@pytest.mark.parametrize("utterance,tab", [
+    ("Home dikhao", "home"), ("Customers kholo", "customers"), ("Analytics dikhao", "analytics"),
+    ("Settings kholo", "settings"), ("होम दिखाओ", "home"), ("open analytics page", "analytics"),
+])
+def test_voice_navigation(client, utterance, tab):
+    result = process(client, utterance)
+    assert (result["intent"], result["status"], result["navigate_to"]) == ("navigate", "action", tab)
+    assert result["idempotency_key"] is None and result["speech_text"]
+
+
+@pytest.mark.parametrize("utterance,expected", [
+    ("Male voice lagao", ("male", "auto")),
+    ("Speak in English", ("female", "en-IN")),
+    ("Switch to Hindi", ("female", "hi-IN")),
+    ("Switch to Tamil", ("female", "ta-IN")),
+])
+def test_voice_changes_voice_settings(client, utterance, expected):
+    result = process(client, utterance)
+    assert (result["intent"], result["status"]) == ("set_voice", "action")
+    assert settings_of(client) == expected
+    assert result["voice_gender"] == expected[0]
+    if expected[1] != "auto":
+        assert result["reply_language"] == expected[1]
+
+
+def test_female_voice_command_switches_back(client):
+    process(client, "Male voice lagao")
+    assert process(client, "Female voice chuno")["voice_gender"] == "female"
+    assert settings_of(client) == ("female", "auto")
+
+
+def test_noisy_command_changes_nothing(client):
+    assert process(client, "Male voice lagao", confidence=0.4)["status"] == "retry"
+    assert settings_of(client) == ("female", "auto")
+
+
+def test_voice_csv_export_still_requires_the_pin(client):
+    result = process(client, "CSV export karo")
+    assert (result["intent"], result["export_csv"]) == ("export_csv", True)
+    assert "entry_id" not in json.dumps(result)  # no ledger data comes back over voice
+    assert client.get("/api/export/csv").status_code == 401
+
+
+@pytest.mark.parametrize("utterance", [
+    "PIN badlo 5678", "change my pin to 4321", "naya PIN 9999 set karo", "mera pin 1111 karo", "पिन बदलो",
+])
+def test_voice_can_never_change_the_pin(client, db, utterance):
+    with db() as conn:
+        before_hash = conn.execute("SELECT pin_hash FROM shops").fetchone()[0]
+        before_drafts = conn.execute("SELECT COUNT(*) FROM pending_entries").fetchone()[0]
+    result = process(client, utterance)
+    assert (result["intent"], result["status"]) == ("pin_change_blocked", "action")
+    assert not re.search(r"\d{4}", json.dumps({k: result[k] for k in ("prompt", "speech_text")}))
+    with db() as conn:
+        assert conn.execute("SELECT pin_hash FROM shops").fetchone()[0] == before_hash
+        assert conn.execute("SELECT COUNT(*) FROM pending_entries").fetchone()[0] == before_drafts
+    assert client.get("/api/metrics", headers=PIN).status_code == 200
+
+
+@pytest.mark.parametrize("utterance,intent", [
+    ("Ramesh Gupta ka hisaab dikhao", "balance_query"),
+    ("Ramesh customer ko 2 kilo cheeni", "credit_sale"),
+    ("aaj ka hisaab kya hai", "summary_query"),
+    ("undo karo", "undo"),
+    ("haan theek hai", "confirm"),
+    ("nahi rehne do", "cancel"),
+])
+def test_commands_do_not_swallow_ledger_speech(client, db, utterance, intent):
+    customers, items = catalogs(db)
+    assert voice_pipeline.parse_utterance(utterance, customers, items).intent == intent

@@ -1,4 +1,8 @@
-"""Fictional demo shop. Balances are derived only from the backdated ledger rows below."""
+"""Fictional demo shop. Balances are derived only from the backdated ledger rows below.
+
+Phone numbers are the demo test series 9190000000NN (NN = customer position); never put a
+real person's number here, because the app builds WhatsApp links from these values.
+"""
 
 import sqlite3
 from datetime import timedelta
@@ -25,33 +29,33 @@ ITEMS = [
 
 # Entries: ("sale", days_ago, rupees) | ("sale", days_ago, [(item, qty) | (item, qty, rupees)]) | ("pay", days_ago, rupees)
 CUSTOMERS = [
-    {"name": "Ramesh Gupta", "phone": "9876543210", "house": "B-12", "doorstep": True, "entries": [
+    {"name": "Ramesh Gupta", "phone": "919000000001", "house": "B-12", "doorstep": True, "entries": [
         ("sale", 45, 800), ("pay", 40, 500), ("sale", 20, 615),
         ("sale", 3, [("Cheeni", "2"), ("Toor Dal", "1"), ("Atta", "3"), ("Milk", "0.5")]),
     ]},  # ₹1,315
     {"name": "Ramesh Yadav", "phone": None, "tag": "doodh", "doorstep": True, "entries": [
         ("sale", 35, [("Milk", "5")]), ("sale", 15, [("Milk", "6")]), ("pay", 10, 300), ("sale", 2, [("Milk", "4")]),
     ]},  # ₹600
-    {"name": "Sunita Sharma", "phone": "9812345670", "house": "A-4", "entries": [
+    {"name": "Sunita Sharma", "phone": "919000000003", "house": "A-4", "entries": [
         ("sale", 50, 1200), ("pay", 25, 1200), ("sale", 5, 450),
     ]},
-    {"name": "Mohammed Irfan", "phone": "9811122233", "entries": [("sale", 60, 2000), ("pay", 31, 1000)]},
-    {"name": "Priya Nair", "phone": "9845012345", "entries": [
+    {"name": "Mohammed Irfan", "phone": "919000000004", "entries": [("sale", 60, 2000), ("pay", 31, 1000)]},
+    {"name": "Priya Nair", "phone": "919000000005", "entries": [
         ("sale", 12, 780), ("sale", 1, [("Sunflower Oil", "1", 220)]),
     ]},
-    {"name": "Lakshmi Iyer", "phone": "9840098765", "tag": "school", "entries": [("sale", 33, 500), ("pay", 6, 500)]},
-    {"name": "Arjun Singh", "phone": "9899001122", "entries": [("sale", 9, 1450), ("pay", 4, 450)]},
-    {"name": "Fatima Begum", "phone": "9822334455", "house": "C-7", "doorstep": True, "entries": [
+    {"name": "Lakshmi Iyer", "phone": "919000000006", "tag": "school", "entries": [("sale", 33, 500), ("pay", 6, 500)]},
+    {"name": "Arjun Singh", "phone": "919000000007", "entries": [("sale", 9, 1450), ("pay", 4, 450)]},
+    {"name": "Fatima Begum", "phone": "919000000008", "house": "C-7", "doorstep": True, "entries": [
         ("sale", 40, 650), ("sale", 18, 350), ("pay", 7, 200),
     ]},
-    {"name": "Karthik Raman", "phone": "9884455667", "entries": [
+    {"name": "Karthik Raman", "phone": "919000000009", "entries": [
         ("sale", 2, [("Toor Dal", "1.5"), ("Cheeni", "1"), ("Atta", "1")]),
     ]},
-    {"name": "Geeta Devi", "phone": "9810011223", "house": "D-3", "doorstep": True, "entries": [
+    {"name": "Geeta Devi", "phone": "919000000010", "house": "D-3", "doorstep": True, "entries": [
         ("sale", 28, 900), ("pay", 14, 400),
     ]},
-    {"name": "Vikram Patel", "phone": "9870098700", "entries": [("sale", 70, 1500), ("pay", 45, 500), ("pay", 22, 500)]},
-    {"name": "Anjali Verma", "phone": "9867543210", "entries": [("sale", 3, 1200), ("pay", 1, 1500)]},  # ₹300 advance
+    {"name": "Vikram Patel", "phone": "919000000011", "entries": [("sale", 70, 1500), ("pay", 45, 500), ("pay", 22, 500)]},
+    {"name": "Anjali Verma", "phone": "919000000012", "entries": [("sale", 3, 1200), ("pay", 1, 1500)]},  # ₹300 advance
 ]
 
 

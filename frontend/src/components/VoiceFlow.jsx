@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errorText } from "../api.js";
 import { rupees, rupeesToPaise, validMobile } from "../format.js";
-import { listenOnce, recognitionSupported, speak } from "../voice.js";
+import { chime, listenOnce, recognitionSupported, speak } from "../voice.js";
 import Icon from "./Icon.jsx";
 import ReminderSheet from "./ReminderSheet.jsx";
 import Sheet from "./Sheet.jsx";
 
 const LOW_CONFIDENCE = 0.8;
+const MIN_REPLY_CONFIDENCE = 0.65; // below this a spoken "haan" is not trusted to save money
+const REPLY_WINDOW_MS = 7000;
 // Must match RATE_CHANGED_DETAIL in backend/app/ledger_service.py
 const RATE_CHANGED = "Item rate changed — please preview and confirm again";
 
@@ -15,22 +17,85 @@ const RATE_CHANGED = "Item rate changed — please preview and confirm again";
  * disambiguate / new_customer / needs_amount -> /api/voice/resolve -> ready ("Confirm karein?")
  * -> /api/ledger/commit (idempotency_key). Query answers render as an info sheet.
  */
-export default function VoiceFlow({ flow, live, notify, onResult, onCommitted, onReminderSent, onClose }) {
+export default function VoiceFlow({
+  flow, live, listenLang, notify, onResult, onCommitted, onReminderSent, onClose,
+}) {
   const { result, transcript } = flow;
   const [busy, setBusy] = useState(false);
-  const spoken = useRef(null);
+  const [ear, setEar] = useState("off"); // off | speaking | listening | waiting
+  const generation = useRef(0); // bumps whenever pending speech / listening must be ignored
+  const speech = useRef(null);
+  const capture = useRef(null);
+  const settled = useRef(false); // one decision per pop-up: voice and tap can't both act
+  const actions = useRef({});
 
+  function stopHandsFree() {
+    generation.current += 1;
+    speech.current?.cancel();
+    speech.current = null;
+    capture.current?.abort();
+    capture.current = null;
+    setEar("off");
+  }
+
+  /** Listen once for "haan" / "nahi". The server classifies the reply and writes nothing. */
+  async function listenForReply() {
+    if (settled.current || !recognitionSupported()) return;
+    stopHandsFree();
+    const turn = generation.current;
+    const stale = () => turn !== generation.current || settled.current;
+    try {
+      chime("start");
+      capture.current = listenOnce({ lang: listenLang, maxMs: REPLY_WINDOW_MS });
+      setEar("listening");
+      const heard = await capture.current.promise;
+      if (stale()) return;
+      capture.current = null;
+      if (!heard || heard.confidence < MIN_REPLY_CONFIDENCE) {
+        setEar("waiting");
+        return;
+      }
+      const { decision } = await api("/api/voice/confirm-reply", { method: "POST", body: { text: heard.transcript } });
+      if (stale()) return;
+      if (decision === "confirm") actions.current.commit();
+      else if (decision === "cancel") actions.current.cancel();
+      else {
+        setEar("waiting");
+        notify(`“${heard.transcript}” — ‘Haan’ ya ‘Cancel’ boliye`, "warn");
+      }
+    } catch (error) {
+      if (!stale()) {
+        setEar("waiting");
+        notify(errorText(error), "warn");
+      }
+    }
+  }
+
+  // Read each new state aloud; once "Confirm karein?" has finished, start listening by itself.
   useEffect(() => {
-    if (spoken.current === result) return;
-    spoken.current = result;
-    speak(result.prompt, { live });
-  }, [result, live]);
+    stopHandsFree();
+    settled.current = false;
+    const turn = generation.current;
+    const utterance = speak(result.speech_text || result.prompt, {
+      lang: result.reply_language || "hi-IN", gender: result.voice_gender || "female", live,
+    });
+    speech.current = utterance;
+    if (result.status === "ready") {
+      setEar("speaking");
+      utterance.done.then((finished) => {
+        if (finished && turn === generation.current) listenForReply();
+      });
+    }
+    return stopHandsFree; // speak() only cancels if this is still the newest sentence
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [result]);
 
   async function run(task) {
     setBusy(true);
     try {
       await task();
     } catch (error) {
+      settled.current = false;
       notify(errorText(error), "error");
     } finally {
       setBusy(false);
@@ -46,8 +111,11 @@ export default function VoiceFlow({ flow, live, notify, onResult, onCommitted, o
       onResult(next);
     });
 
-  const commit = () =>
-    run(async () => {
+  const commit = () => {
+    if (settled.current) return undefined;
+    settled.current = true;
+    stopHandsFree();
+    return run(async () => {
       let saved;
       try {
         saved = await api("/api/ledger/commit", {
@@ -67,26 +135,19 @@ export default function VoiceFlow({ flow, live, notify, onResult, onCommitted, o
       }
       onCommitted(saved, result);
     });
+  };
 
   async function cancel() {
+    if (settled.current) return;
+    settled.current = true;
+    stopHandsFree();
     if (result.idempotency_key) {
       api("/api/ledger/cancel", { method: "POST", body: { idempotency_key: result.idempotency_key } }).catch(() => {});
     }
     onClose();
   }
 
-  const voiceReply = () =>
-    run(async () => {
-      const heard = await listenOnce({ lang: "hi-IN", maxMs: 5000 }).promise;
-      if (!heard) return notify("Kuch sunai nahi diya", "warn");
-      const reply = await api("/api/voice/process", {
-        method: "POST",
-        body: { text: heard.transcript, confidence: heard.confidence },
-      });
-      if (reply.intent === "confirm") await commit();
-      else if (reply.intent === "cancel") await cancel();
-      else notify(`“${heard.transcript}” — ‘Haan’ ya ‘Nahi’ boliye`, "warn");
-    });
+  actions.current = { commit, cancel };
 
   // A sendable reminder (direct, or after disambiguation) opens the WhatsApp preview.
   if (result.intent === "send_reminder" && result.status === "answer" && result.reminder?.wa_link) {
@@ -95,7 +156,7 @@ export default function VoiceFlow({ flow, live, notify, onResult, onCommitted, o
 
   switch (result.status) {
     case "ready":
-      return <ConfirmSheet {...{ result, transcript, busy, commit, cancel, voiceReply }} />;
+      return <ConfirmSheet {...{ result, transcript, busy, commit, cancel, ear }} voiceReply={listenForReply} />;
     case "disambiguate":
       return <DisambiguateSheet {...{ result, busy, resolve, cancel, onResult }} />;
     case "new_customer":
@@ -111,22 +172,33 @@ function Transcript({ text }) {
   return text ? <p className="transcript">“{text}”</p> : null;
 }
 
-function ConfirmSheet({ result, transcript, busy, commit, cancel, voiceReply }) {
+const EAR_TEXT = {
+  speaking: "🔊 Sunaa rahe hain… uske baad ‘Haan’ ya ‘Cancel’ boliye",
+  listening: "🎙 Sun rahe hain — ‘Haan / Likho’ ya ‘Nahi / Cancel’ boliye",
+  waiting: "Mic button dabakar dobara boliye, ya neeche tap kijiye",
+};
+
+function ConfirmSheet({ result, transcript, busy, commit, cancel, voiceReply, ear }) {
   const low = result.confidence < LOW_CONFIDENCE;
+  const cash = result.intent === "cash_sale";
   const name = result.customer?.name ?? result.new_customer_name;
   const oldBalance = result.customer?.balance_paise ?? 0;
   return (
     <Sheet title="Confirm karein?" onClose={cancel}>
       <Transcript text={transcript} />
-      <div className="who">
-        <strong>{name}</strong>
-        {result.customer ? <span>{result.customer.label}</span> : <span className="chip amber">Naya customer</span>}
-      </div>
+      {cash ? (
+        <div className="who cash-who"><strong>Cash Sale — No Udhaar</strong></div>
+      ) : (
+        <div className="who">
+          <strong>{name}</strong>
+          {result.customer ? <span>{result.customer.label}</span> : <span className="chip amber">Naya customer</span>}
+        </div>
+      )}
       <ul className="lines">
         {result.lines.map((line) => (
           <li key={line.index} className={low ? "low" : ""}>
-            <span className={`tag ${line.entry_type === "payment_received" ? "tag-in" : "tag-out"}`}>
-              {line.entry_type === "payment_received" ? "Jama" : "Udhaar"}
+            <span className={`tag ${line.entry_type === "credit_sale" ? "tag-out" : "tag-in"}`}>
+              {line.entry_type === "payment_received" ? "Jama" : line.entry_type === "cash_sale" ? "Cash" : "Udhaar"}
             </span>
             <span className="line-desc">{line.description}</span>
             <b className={low ? "amber-text" : ""}>{rupees(line.amount_paise)}</b>
@@ -138,22 +210,31 @@ function ConfirmSheet({ result, transcript, busy, commit, cancel, voiceReply }) 
           Awaaz thodi saaf nahi thi ({Math.round(result.confidence * 100)}%) — amber rakam dhyaan se dekhiye.
         </p>
       )}
-      <div className="balance-move">
-        <div><small>Purana balance</small><b>{rupees(oldBalance)}</b></div>
-        <span aria-hidden="true">→</span>
-        <div>
-          <small>Naya balance</small>
-          <b className={result.projected_balance_paise < 0 ? "crimson-text" : ""}>
-            {rupees(result.projected_balance_paise)}
-          </b>
+      {cash ? (
+        <div className="balance-move">
+          <div><small>Cash mila</small><b>{rupees(result.totals.cash_sale_paise)}</b></div>
+          <div><small>Kisi ka khata nahi badlega</small></div>
         </div>
-      </div>
+      ) : (
+        <div className="balance-move">
+          <div><small>Purana balance</small><b>{rupees(oldBalance)}</b></div>
+          <span aria-hidden="true">→</span>
+          <div>
+            <small>Naya balance</small>
+            <b className={result.projected_balance_paise < 0 ? "crimson-text" : ""}>
+              {rupees(result.projected_balance_paise)}
+            </b>
+          </div>
+        </div>
+      )}
       {result.advance_warning && <p className="warn-box" role="alert">{result.advance_warning}</p>}
+      {EAR_TEXT[ear] && <p className={`ear ear-${ear}`} aria-live="polite">{EAR_TEXT[ear]}</p>}
       <div className="actions">
-        <button type="button" className="btn ghost" onClick={cancel} disabled={busy}>Nahi</button>
+        <button type="button" className="btn ghost" onClick={cancel} disabled={busy}>Cancel</button>
         {recognitionSupported() && (
-          <button type="button" className="btn outline" onClick={voiceReply} disabled={busy} aria-label="Haan ya nahi boliye">
-            <Icon name="mic" size={18} /> Boliye
+          <button type="button" className="btn outline mic-reply" onClick={voiceReply}
+            disabled={busy || ear === "listening"} aria-label="Haan ya nahi boliye">
+            <Icon name="mic" size={18} />
           </button>
         )}
         <button type="button" className="btn primary" onClick={commit} disabled={busy}>
@@ -172,7 +253,7 @@ function DisambiguateSheet({ result, busy, resolve, cancel, onResult }) {
     const name = option.label.replace(/\s*\(.*\)$/, "");
     const answer = balance > 0 ? `${name} ka ${rupees(balance)} baaki hai.`
       : balance < 0 ? `${name} ka ${rupees(-balance)} advance hai.` : `${name} ka koi baaki nahi hai.`;
-    onResult({ ...result, status: "answer", answer, prompt: answer });
+    onResult({ ...result, status: "answer", answer, prompt: answer, speech_text: answer });
   }
   return (
     <Sheet title="Kaun sa customer?" onClose={cancel}>

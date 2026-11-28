@@ -3,7 +3,17 @@ import { useEffect, useMemo, useState } from "react";
 import { api, errorText } from "../api.js";
 import Icon from "../components/Icon.jsx";
 import Sheet from "../components/Sheet.jsx";
+import { exportCsv } from "../exportCsv.js";
 import { rupees } from "../format.js";
+import { speak } from "../voice.js";
+
+const GENDERS = [{ id: "female", label: "Female" }, { id: "male", label: "Male" }];
+const LANGUAGE_OPTIONS = [
+  { id: "auto", label: "Auto (jaisa aap bolein)" },
+  { id: "en-IN", label: "English" },
+  { id: "hi-IN", label: "Hindi / हिन्दी" },
+  { id: "ta-IN", label: "Tamil / தமிழ்" },
+];
 
 const UPI_PATTERN = /^[A-Za-z0-9._-]{2,256}@[A-Za-z]{2,64}$/;
 
@@ -55,19 +65,20 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
       return true;
     });
 
-  const downloadCsv = () =>
-    guarded("CSV backup ke liye PIN daaliye", async (pin) => {
-      const response = await api("/api/export/csv", { pin, raw: true });
-      const url = URL.createObjectURL(await response.blob());
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `bolpe-khata-${new Date().toISOString().slice(0, 10)}.csv`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      return true;
-    }, "CSV backup download ho gaya");
+  const downloadCsv = () => guarded("CSV backup ke liye PIN daaliye", exportCsv, "CSV backup download ho gaya");
+
+  async function saveVoice(change) {
+    try {
+      const saved = await api("/api/settings/voice", { method: "PATCH", body: change });
+      refresh();
+      const hindi = saved.preferred_language === "hi-IN" || saved.preferred_language === "auto";
+      speak(hindi ? "Namaste, yeh aapki nayi awaaz hai" : "Hello, this is your new voice", {
+        lang: hindi ? "hi-IN" : "en-IN", gender: saved.voice_gender, live: health?.voice_mode === "live",
+      });
+    } catch (e) {
+      notify(errorText(e), "error");
+    }
+  }
 
   const target = customers.find((c) => String(c.id) === deleteId);
   const anonymize = () =>
@@ -95,6 +106,28 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
           <dt>Maalik</dt><dd>{settings?.owner_name}</dd>
           <dt>Voice</dt><dd>{health?.mock_mode ? "Demo Voice Mode (No API Key Required)" : "Sarvam live"}</dd>
         </dl>
+      </section>
+
+      <section className="card">
+        <h2>Voice &amp; Language</h2>
+        <div className="seg seg-wide" role="radiogroup" aria-label="Awaaz">
+          {GENDERS.map((g) => (
+            <button key={g.id} type="button" role="radio" aria-checked={settings?.voice_gender === g.id}
+              className={settings?.voice_gender === g.id ? "on" : ""} onClick={() => saveVoice({ voice_gender: g.id })}>
+              {g.label}
+            </button>
+          ))}
+        </div>
+        <label className="field voice-language">
+          <span>Bolne ki bhasha</span>
+          <select value={settings?.preferred_language ?? "auto"}
+            onChange={(e) => saveVoice({ preferred_language: e.target.value })}>
+            {LANGUAGE_OPTIONS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+          </select>
+        </label>
+        <p className="muted small">
+          Demo mode mein awaaz aapke phone ya browser ki Indian voices par nirbhar hai. Tamil jawab abhi English mein bole jaate hain.
+        </p>
       </section>
 
       <section className="card">

@@ -1,17 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, errorText } from "../api.js";
+import CashSaleSheet from "../components/CashSaleSheet.jsx";
 import Icon from "../components/Icon.jsx";
 import UndoBanner from "../components/UndoBanner.jsx";
 import VoiceFlow from "../components/VoiceFlow.jsx";
+import { exportCsv } from "../exportCsv.js";
 import { rupees, timeAgo } from "../format.js";
 import {
-  MAX_SECONDS, chime, listenOnce, recognitionSupported, recordAudio, recordingSupported, speak,
+  MAX_SECONDS, chime, listenOnce, recognitionLanguage, recognitionSupported, recordAudio, recordingSupported, speak,
 } from "../voice.js";
 
 const CHIP_IDS = ["mixed_correction", "duplicate_name", "hindi_payment"];
 const POPUP_STATUSES = new Set(["ready", "disambiguate", "new_customer", "needs_amount", "answer"]);
 
-export default function Home({ health, settings, refreshKey, refresh, notify }) {
+export default function Home({
+  health, settings, refreshKey, refresh, notify, goTo, withPin, forgetPin, voiceRequest, onVoiceRequestHandled,
+}) {
   const [summary, setSummary] = useState(null);
   const [recent, setRecent] = useState([]);
   const [presets, setPresets] = useState([]);
@@ -20,6 +24,9 @@ export default function Home({ health, settings, refreshKey, refresh, notify }) 
   const [secondsLeft, setSecondsLeft] = useState(MAX_SECONDS);
   const [flow, setFlow] = useState(null);
   const [undo, setUndo] = useState(null);
+  const [cashOpen, setCashOpen] = useState(false);
+  const handledRequest = useRef(null);
+  const listenLang = recognitionLanguage(settings);
   const capture = useRef(null);
   const inputRef = useRef(null);
   const live = health?.voice_mode === "live";
@@ -46,17 +53,36 @@ export default function Home({ health, settings, refreshKey, refresh, notify }) 
     return () => clearInterval(timer);
   }, [phase]);
 
-  const handleResult = useCallback((result, transcript) => {
+  const say = (result) => speak(result.speech_text || result.prompt, {
+    lang: result.reply_language || "hi-IN", gender: result.voice_gender || "female", live,
+  });
+
+  async function voiceExport() {
+    forgetPin(); // a spoken export must never reuse a recently typed PIN
+    try {
+      const done = await withPin("CSV backup ke liye PIN daaliye", exportCsv);
+      if (done) notify("CSV backup download ho gaya");
+    } catch (error) {
+      notify(errorText(error), "error");
+    }
+  }
+
+  function handleResult(result, transcript) {
     if (POPUP_STATUSES.has(result.status)) {
       setFlow({ result, transcript });
-    } else if (result.status === "action" && result.intent === "undo" && result.undo_group_id) {
-      undoGroup(result.undo_group_id);
-    } else {
-      notify(result.prompt, result.status === "action" ? "info" : "warn");
-      speak(result.prompt, { live });
+      return;
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [live, notify]);
+    if (result.intent === "undo" && result.undo_group_id) {
+      undoGroup(result.undo_group_id);
+      return;
+    }
+    const blocked = result.intent === "pin_change_blocked";
+    notify(result.prompt, result.status === "action" && !blocked ? "info" : "warn");
+    say(result);
+    if (result.intent === "navigate") goTo(result.navigate_to);
+    else if (result.intent === "set_voice") refresh(); // reload the saved voice settings
+    else if (result.export_csv) voiceExport();
+  }
 
   async function submitText(utterance, confidence = 1) {
     const clean = utterance.trim();
@@ -96,12 +122,12 @@ export default function Home({ health, settings, refreshKey, refresh, notify }) 
         const form = new FormData();
         form.append("file", blob, "voice.webm");
         form.append("duration_ms", String(durationMs));
-        form.append("language", "hi-IN");
+        form.append("language", listenLang);
         const result = await api("/api/voice/process-audio", { method: "POST", form });
         handleResult(result, result.transcript);
         setPhase("idle");
       } else {
-        capture.current = listenOnce({ lang: "hi-IN", maxMs: MAX_SECONDS * 1000 });
+        capture.current = listenOnce({ lang: listenLang, maxMs: MAX_SECONDS * 1000 });
         const heard = await capture.current.promise;
         chime("end");
         if (!heard) {
@@ -120,16 +146,30 @@ export default function Home({ health, settings, refreshKey, refresh, notify }) 
     }
   }
 
+  // The floating mic on other tabs jumps here and starts listening.
+  useEffect(() => {
+    if (!voiceRequest || handledRequest.current === voiceRequest) return;
+    handledRequest.current = voiceRequest;
+    onVoiceRequestHandled();
+    toggleMic();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voiceRequest]);
+
   function onCommitted(saved, result) {
     setFlow(null);
     const durationMs = Date.parse(saved.undo_expires_at) - Date.parse(saved.entries[0].created_at);
     setUndo({
       groupId: saved.group_id,
-      label: `${saved.customer.name} · naya balance ${rupees(saved.balance_paise)}`,
+      label: saved.customer
+        ? `${saved.customer.name} · naya balance ${rupees(saved.balance_paise)}`
+        : `Cash Sale ${rupees(saved.entries.reduce((sum, e) => sum + e.amount_paise, 0))}`,
       deadline: Date.now() + durationMs,
       durationMs,
     });
-    speak(result.advance_warning ? "Advance ke saath likh diya" : "Likh diya", { live });
+    const hindi = result.reply_language === "hi-IN";
+    const advance = Boolean(result.advance_warning);
+    const done = hindi ? (advance ? "Advance ke saath likh diya" : "Likh diya") : advance ? "Saved with advance" : "Saved";
+    speak(done, { lang: result.reply_language, gender: result.voice_gender, live });
     refresh();
   }
 
@@ -137,7 +177,9 @@ export default function Home({ health, settings, refreshKey, refresh, notify }) 
     setUndo((u) => (u ? { ...u, busy: true } : u));
     try {
       const done = await api(`/api/ledger/undo/${groupId}`, { method: "POST" });
-      notify(`Undo ho gaya · ${done.customer.name} ka balance ${rupees(done.balance_paise)}`);
+      notify(done.customer
+        ? `Undo ho gaya · ${done.customer.name} ka balance ${rupees(done.balance_paise)}`
+        : "Undo ho gaya · cash sale hata di");
       refresh();
     } catch (error) {
       notify(errorText(error), "error");
@@ -165,6 +207,7 @@ export default function Home({ health, settings, refreshKey, refresh, notify }) 
         <div className="summary-meta">
           <span>{summary?.customers_with_dues ?? "–"} customers par baaki</span>
           <span>Aaj: {rupees(summary?.today.credit_sales_paise ?? 0)} udhaar · {rupees(summary?.today.payments_paise ?? 0)} jama</span>
+          <span>Aaj ki cash bikri: {rupees(summary?.today.cash_sales_paise ?? 0)}</span>
         </div>
       </section>
 
@@ -185,6 +228,11 @@ export default function Home({ health, settings, refreshKey, refresh, notify }) 
           </div>
         )}
       </section>
+
+      <button type="button" className="btn outline wide cash-btn" disabled={phase !== "idle"}
+        onClick={() => setCashOpen(true)}>
+        + Cash Sale
+      </button>
 
       <div className="chips" role="list" aria-label="Example prompts">
         {chips.map((preset) => (
@@ -229,7 +277,7 @@ export default function Home({ health, settings, refreshKey, refresh, notify }) 
                   {entry.description || (entry.entry_type === "payment_received" ? "Payment" : "Saman")} · {timeAgo(entry.created_at)}
                 </span>
               </div>
-              <b className={entry.amount_paise < 0 ? "in" : "out"}>
+              <b className={entry.amount_paise < 0 || entry.entry_type === "cash_sale" ? "in" : "out"}>
                 {entry.amount_paise < 0 ? "−" : "+"}{rupees(Math.abs(entry.amount_paise))}
               </b>
             </li>
@@ -237,8 +285,13 @@ export default function Home({ health, settings, refreshKey, refresh, notify }) 
         </ul>
       </section>
 
+      {cashOpen && (
+        <CashSaleSheet notify={notify} onClose={() => setCashOpen(false)}
+          onDraft={(result) => { setCashOpen(false); setFlow({ result, transcript: "" }); }} />
+      )}
+
       {flow && (
-        <VoiceFlow flow={flow} live={live} notify={notify}
+        <VoiceFlow flow={flow} live={live} listenLang={listenLang} notify={notify}
           onResult={(next) => setFlow((f) => ({ ...f, result: next }))}
           onCommitted={onCommitted}
           onReminderSent={() => { setFlow(null); refresh(); }}

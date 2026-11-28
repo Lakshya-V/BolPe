@@ -63,7 +63,7 @@ export function listenOnce({ lang = "hi-IN", maxMs = MAX_SECONDS * 1000 } = {}) 
   });
   recognition.start();
   timer = setTimeout(() => recognition.stop(), maxMs);
-  return { promise, stop: () => recognition.stop() };
+  return { promise, stop: () => recognition.stop(), abort: () => recognition.abort() };
 }
 
 /** Raw mic capture (live Sarvam mode). Resolves {blob, durationMs}. */
@@ -89,26 +89,129 @@ export async function recordAudio({ maxMs = MAX_SECONDS * 1000 } = {}) {
   return { promise, stop: () => recorder.state !== "inactive" && recorder.stop() };
 }
 
-/** Speak a prompt: Sarvam TTS when live, otherwise browser SpeechSynthesis. */
-export async function speak(text, { lang = "hi-IN", live = false } = {}) {
-  if (!text) return;
-  if (live) {
-    try {
-      const result = await api("/api/voice/speak", { method: "POST", body: { text, language: lang } });
-      if (result.audio_base64) {
-        await new Audio(`data:${result.content_type};base64,${result.audio_base64}`).play();
-        return;
-      }
-    } catch {
-      /* fall through to the browser voice */
-    }
+/** Recognition needs one concrete language; "auto" listens in Hindi, which also catches Hinglish. */
+export function recognitionLanguage(settings) {
+  const preferred = settings?.preferred_language;
+  return preferred && preferred !== "auto" ? preferred : "hi-IN";
+}
+
+// The Web Speech API does not expose gender, so match well-known Indian voice names.
+const FEMALE_NAMES = /\b(female|heera|neerja|swara|kalpana|veena|lekha|aditi|raveena|priya|ananya|aashi|kavya)\b/i;
+const MALE_NAMES = /\b(male|ravi|prabhat|madhur|hemant|rishi|kunal|aarav|rehaan)\b/i;
+
+const voiceLang = (voice) => voice.lang.replace("_", "-").toLowerCase();
+
+function voiceGender(voice) {
+  if (FEMALE_NAMES.test(voice.name)) return "female";
+  return MALE_NAMES.test(voice.name) ? "male" : null;
+}
+
+/** Choose an Indian voice only (en-IN / hi-IN), preferring the requested language, then gender. */
+export function pickVoice(voices, lang, gender) {
+  const wanted = lang.toLowerCase();
+  const other = wanted === "hi-in" ? "en-in" : "hi-in";
+  const inLang = (code) => voices.filter((v) => voiceLang(v) === code);
+  for (const code of [wanted, other]) {
+    const match = inLang(code).find((v) => voiceGender(v) === gender);
+    if (match) return { voice: match, genderMatched: true };
   }
+  const fallback = inLang(wanted)[0] || inLang(other)[0] || null;
+  return { voice: fallback, genderMatched: false };
+}
+
+let voicesPromise;
+
+/** Browsers load voices asynchronously; wait once, briefly, so the first sentence uses the right one. */
+function loadVoices() {
   const synth = window.speechSynthesis;
-  if (!synth) return;
-  synth.cancel();
-  const utterance = new SpeechSynthesisUtterance(text);
-  utterance.lang = lang;
-  const voice = synth.getVoices().find((v) => v.lang === lang);
-  if (voice) utterance.voice = voice;
-  synth.speak(utterance);
+  if (!synth) return Promise.resolve([]);
+  if (synth.getVoices().length) return Promise.resolve(synth.getVoices());
+  voicesPromise ??= new Promise((resolve) => {
+    const finish = () => resolve(synth.getVoices());
+    synth.addEventListener?.("voiceschanged", finish, { once: true });
+    setTimeout(finish, 700);
+  }).finally(() => {
+    voicesPromise = undefined;
+  });
+  return voicesPromise;
+}
+
+if (typeof window !== "undefined") window.speechSynthesis?.getVoices(); // warm-up
+
+let sequence = 0; // only the newest utterance may be cancelled by its owner
+let currentAudio = null;
+
+function stopPlayback() {
+  window.speechSynthesis?.cancel();
+  currentAudio?.pause();
+  currentAudio = null;
+}
+
+/**
+ * Speak a prompt: Sarvam TTS when live, otherwise a browser Indian voice.
+ * Returns { done, cancel }. `done` resolves true only if speech finished uninterrupted.
+ */
+export function speak(text, { lang = "hi-IN", gender = "female", live = false } = {}) {
+  const mine = ++sequence;
+  let settle;
+  const done = new Promise((resolve) => {
+    settle = resolve;
+  });
+  const stale = () => mine !== sequence;
+  const cancel = () => {
+    if (!stale()) {
+      sequence += 1;
+      stopPlayback();
+    }
+    settle(false);
+  };
+
+  (async () => {
+    if (!text) return settle(true);
+    stopPlayback(); // never queue behind an older sentence
+    if (live) {
+      try {
+        const result = await api("/api/voice/speak", {
+          method: "POST", body: { text, language: lang, voice_gender: gender },
+        });
+        if (stale()) return settle(false);
+        if (result.audio_base64) {
+          const audio = new Audio(`data:${result.content_type};base64,${result.audio_base64}`);
+          currentAudio = audio;
+          audio.onended = () => settle(!stale());
+          audio.onerror = () => settle(!stale());
+          audio.onpause = () => !audio.ended && settle(false);
+          await audio.play();
+          return undefined;
+        }
+      } catch {
+        /* fall through to the browser voice */
+      }
+    }
+    const synth = window.speechSynthesis;
+    if (!synth) return settle(true);
+    // Demo mode speaks Hinglish with a Hindi voice, everything else (incl. Tamil) in Indian English.
+    const target = lang === "hi-IN" ? "hi-IN" : "en-IN";
+    const { voice, genderMatched } = pickVoice(await loadVoices(), target, gender);
+    if (stale()) return settle(false);
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = voice ? voice.lang : target;
+    if (voice) utterance.voice = voice;
+    utterance.rate = 1.05;
+    // No voice of that gender installed: nudge the pitch so the toggle is still audible.
+    utterance.pitch = genderMatched ? 1 : gender === "male" ? 0.75 : 1.15;
+    utterance.onend = () => settle(!stale());
+    utterance.onerror = () => settle(false);
+    synth.speak(utterance);
+    // Some browsers never fire onend; don't leave the hands-free flow waiting.
+    const watchdog = () => {
+      if (stale()) settle(false);
+      else if (synth.speaking) setTimeout(watchdog, 500);
+      else settle(true);
+    };
+    setTimeout(watchdog, 2000 + text.length * 90);
+    return undefined;
+  })().catch(() => settle(false));
+
+  return { done, cancel };
 }

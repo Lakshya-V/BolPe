@@ -10,11 +10,14 @@ from app import timeutil
 def insert_group(
     connection: sqlite3.Connection,
     shop_id: int,
-    customer_id: int,
+    customer_id: int | None,
     lines: list[dict],
     created_at: datetime,
 ) -> str:
-    """Insert all lines under one shared group_id and update balance + stats."""
+    """Insert all lines under one shared group_id and update balance + stats.
+
+    `customer_id` is None only for cash sales, which never touch a customer balance.
+    """
     group_id = uuid.uuid4().hex
     created = timeutil.to_iso(created_at)
     day = timeutil.ist_day(created_at)
@@ -40,13 +43,14 @@ def insert_group(
         )
         total += line["amount_paise"]
         _apply_stats(connection, shop_id, day, line, sign=1)
-    _bump_balance(connection, shop_id, customer_id, total, created)
+    if customer_id is not None:
+        _bump_balance(connection, shop_id, customer_id, total, created)
     return group_id
 
 
 def reverse_group(
     connection: sqlite3.Connection, shop_id: int, group_id: str, now: datetime
-) -> tuple[str, int]:
+) -> tuple[str, int | None]:
     """Append compensating reversal rows for every row in group_id. Returns (new group, customer)."""
     rows = connection.execute(
         """SELECT id, customer_id, entry_type, amount_paise, item_id, quantity_milli,
@@ -80,7 +84,8 @@ def reverse_group(
         total -= row["amount_paise"]
         # Net the stats out on the original entry's day.
         _apply_stats(connection, shop_id, timeutil.ist_day(timeutil.parse_iso(row["created_at"])), dict(row), sign=-1)
-    _bump_balance(connection, shop_id, customer_id, total, created)
+    if customer_id is not None:
+        _bump_balance(connection, shop_id, customer_id, total, created)
     return reversal_group, customer_id
 
 
@@ -108,21 +113,25 @@ def _bump_balance(connection: sqlite3.Connection, shop_id: int, customer_id: int
 def _apply_stats(connection: sqlite3.Connection, shop_id: int, day: str, line: dict, sign: int) -> None:
     entry_type = line["entry_type"]
     amount = line["amount_paise"]
-    if entry_type == "credit_sale":
+    if entry_type in ("credit_sale", "cash_sale"):
         cost = line.get("estimated_cost_paise")
         sales = amount * sign
         costed = amount * sign if cost is not None else 0
         cost_delta = (cost or 0) * sign
+        credit = sales if entry_type == "credit_sale" else 0
+        cash = sales if entry_type == "cash_sale" else 0
         connection.execute(
             """INSERT INTO daily_summaries
-               (shop_id, day, credit_sales_paise, costed_sales_paise, estimated_cost_paise, entry_count)
-               VALUES (?, ?, ?, ?, ?, ?)
+               (shop_id, day, credit_sales_paise, cash_sales_paise, costed_sales_paise,
+                estimated_cost_paise, entry_count)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT (shop_id, day) DO UPDATE SET
                  credit_sales_paise = credit_sales_paise + excluded.credit_sales_paise,
+                 cash_sales_paise = cash_sales_paise + excluded.cash_sales_paise,
                  costed_sales_paise = costed_sales_paise + excluded.costed_sales_paise,
                  estimated_cost_paise = estimated_cost_paise + excluded.estimated_cost_paise,
                  entry_count = entry_count + excluded.entry_count""",
-            (shop_id, day, sales, costed, cost_delta, sign),
+            (shop_id, day, credit, cash, costed, cost_delta, sign),
         )
         if line.get("item_id") is not None:
             connection.execute(

@@ -22,7 +22,7 @@ from decimal import Decimal, InvalidOperation
 
 import httpx
 
-from app import config, limits
+from app import config, limits, voice_commands
 from app import metrics as metrics_module
 from app.money import to_milli, to_paise
 
@@ -30,11 +30,15 @@ log = logging.getLogger("bolpe.voice")
 
 RETRY_PROMPT = "Awaaz saaf nahi aayi, dobara boliye"
 CONFIRM_PROMPT = "Confirm karein?"
-LEDGER_INTENTS = frozenset({"credit_sale", "payment_received", "mixed_entry"})
+LEDGER_INTENTS = frozenset({"credit_sale", "payment_received", "mixed_entry", "cash_sale"})
+COMMAND_INTENTS = frozenset({"navigate", "set_voice", "export_csv", "pin_change_blocked"})
 INTENTS = (
-    "credit_sale", "payment_received", "mixed_entry", "balance_query", "summary_query",
-    "send_reminder", "undo", "confirm", "cancel", "unknown",
+    "credit_sale", "payment_received", "mixed_entry", "cash_sale", "balance_query", "summary_query",
+    "send_reminder", "undo", "confirm", "cancel", "navigate", "set_voice", "export_csv",
+    "pin_change_blocked", "unknown",
 )
+# Female / male Sarvam speakers (valid for bulbul:v3)
+TTS_SPEAKERS = {"female": "priya", "male": "shubh"}
 
 DEMO_PRESETS = [
     {"id": "mixed_correction", "label": "Correction + jama", "language": "hi-IN", "confidence": 0.95,
@@ -51,6 +55,8 @@ DEMO_PRESETS = [
      "text": "Priya Nair ko 1 litre sunflower oil"},
     {"id": "advance", "label": "Advance", "language": "hi-IN", "confidence": 0.94,
      "text": "Anjali Verma ne 500 rupaye diye"},
+    {"id": "cash_sale", "label": "Cash sale", "language": "hi-IN", "confidence": 0.94,
+     "text": "Cash mein 2 kilo cheeni biki"},
     {"id": "noisy", "label": "Noisy clip", "language": "hi-IN", "confidence": 0.41,
      "text": "r... ko ... kilo ..."},
 ]
@@ -87,6 +93,16 @@ _NATIVE = {
     "எழுது": "likh", "எழுதுங்க": "likh", "பாக்கி": "baaki", "எவ்வளவு": "kitna", "ஆமா": "haan",
     "ஆமாம்": "haan", "சரி": "seri", "மற்றும்": "aur", "அப்புறம்": "aur", "ரமேஷ்": "ramesh",
     "கார்த்திக்": "karthik", "குப்தா": "gupta", "யாதவ்": "yadav", "லட்சுமி": "lakshmi",
+    # Cash sales, app commands, and spoken yes / no
+    "कैश": "cash", "नकद": "cash", "नक़द": "cash", "बिकी": "biki", "बिका": "bika", "बेचा": "becha",
+    "ரொக்கம்": "cash", "होम": "home", "कस्टमर": "customers", "कस्टमर्स": "customers",
+    "ग्राहक": "customers", "एनालिटिक्स": "analytics", "सेटिंग": "settings", "सेटिंग्स": "settings",
+    "दिखाओ": "dikhao", "खोलो": "kholo", "वॉइस": "voice", "आवाज़": "awaaz", "आवाज": "awaaz",
+    "महिला": "female", "पुरुष": "male", "फीमेल": "female", "मेल": "male", "लगाओ": "lagao",
+    "चुनो": "chuno", "बोलो": "bolo", "इंग्लिश": "english", "अंग्रेज़ी": "english", "हिंदी": "hindi",
+    "हिन्दी": "hindi", "तमिल": "tamil", "सीएसवी": "csv", "एक्सपोर्ट": "export", "पिन": "pin",
+    "बदलो": "badlo", "यस": "yes", "येस": "yes", "ओके": "ok", "कैंसल": "cancel", "कैंसिल": "cancel",
+    "मत": "mat", "जी": "ji",
 }
 _LEXICON = {unicodedata.normalize("NFC", k): v for k, v in _NATIVE.items()}
 _STEMS = sorted((k for k in _LEXICON if len(k) >= 3), key=len, reverse=True)
@@ -151,6 +167,12 @@ _TOPIC_WORDS = {
     "outstanding": {"kul", "total", "baaki", "baki", "bakaya", "overdue", "udhaar", "udhar", "hisaab", "hisab"},
 }
 _TAG_SUFFIX = {"wale", "wala", "waale", "waala", "wali"}
+# Cash sales
+_CASH = {"cash", "nakad", "naqad", "nagad"}
+_SOLD = {"biki", "bika", "bike", "bikri", "becha", "beche", "bechi", "sold", "sale", "sales", "sell"}
+_QUESTION = {"kitna", "kitne", "kitni", "kaunsa", "kaunsi", "kya", "how", "what", "which"}
+_UDHAAR = {"udhaar", "udhar", "udhari", "khata", "khate", "khaata", "khaate", "kadan", "credit"}
+_PARTY_PARTICLES = {"ko", "ne", "se"}
 _FILLERS = {"ko", "ke", "ka", "ki", "ne", "se", "ji", "khate", "khata", "khaate", "khaata", "mein", "me",
             "main", "bhai", "bhaiya", "saab", "sahab", "didi", "aunty", "uncle", "abhi", "kar", "karo",
             "kardo", "lo", "dena", "hai", "ho", "saman", "samaan", "maal", "naam", "pe", "par", "please",
@@ -158,7 +180,8 @@ _FILLERS = {"ko", "ke", "ka", "ki", "ne", "se", "ji", "khate", "khata", "khaate"
             "__tag__", "kiye", "kiya", "gaya", "gayi", "bhejo", "bhej", "dijiye", "do"}
 _VOCAB = (set(_NUMBER_WORDS) | set(_MULTIPLIERS) | set(_FRACTIONS) | set(_UNITS) | _CURRENCY | _SEPARATORS
           | _CORRECTION | _PAYMENT_CUES | _SALE_CUES | _GIVE | _UNDO | _CANCEL | _CONFIRM | _REMINDER
-          | _BALANCE | _SUMMARY | _TAG_SUFFIX | _FILLERS | {"sawa", "paune"})
+          | _BALANCE | _SUMMARY | _TAG_SUFFIX | _FILLERS | _CASH | _SOLD | _UDHAAR
+          | voice_commands.COMMAND_VOCAB | {"sawa", "paune"})
 _GENERIC_HOUSE = re.compile(r"(?<![a-z0-9])[a-z]{1,2}\s*-\s*\d{1,4}(?!\d)")
 _NUMERIC = {"qty", "amt", "bare"}
 
@@ -190,6 +213,7 @@ class ParseResult:
     customer_ids: list[int] = field(default_factory=list)
     new_customer_name: str | None = None
     focus: dict | None = None  # summary_query: {"period": ..., "topics": [...]}
+    command: dict | None = None  # navigate / set_voice payload
 
 
 # ---------------------------------------------------------------- normalisation
@@ -225,6 +249,11 @@ def _tokenize(text: str) -> list[str]:
 def romanize(text: str) -> list[str]:
     """Map Devanagari/Tamil words to the romanized lexicon (used for customer search)."""
     return _tokenize(_normalize_text(text or ""))
+
+
+def confirm_reply(text: str) -> str:
+    """Classify a spoken answer to the confirmation pop-up: confirm / cancel / unclear."""
+    return voice_commands.classify_reply(romanize(text))
 
 
 def _house_pattern(house: str | None) -> re.Pattern | None:
@@ -463,6 +492,10 @@ def parse_utterance(text: str, customers: list[dict], items: list[dict], confide
     if not tokens:
         return ParseResult("unknown", confidence)
 
+    command = voice_commands.detect_command(tokens)
+    if command:
+        return ParseResult(command[0], confidence, command=command[1])
+
     tag_hits: set[int] = set()
     for customer in customers:
         tag = (customer.get("tag") or "").strip().lower()
@@ -541,9 +574,28 @@ def parse_utterance(text: str, customers: list[dict], items: list[dict], confide
     final = _finalize(lines, items_by_id, default_money)
     intent = _classify(tokens, final, any_numeric)
     customer_ids = _match_customers(tokens, house_hits, tag_hits, customers)
+    if final and _is_cash_sale(present, bool(customer_ids)):
+        return ParseResult("cash_sale", confidence, _as_cash_lines(final))
     new_name = None if customer_ids else _name_candidate(tokens, alias_map)
     focus = summary_focus(tokens) if intent == "summary_query" else None
     return ParseResult(intent, confidence, final, customer_ids, new_name, focus)
+
+
+def _is_cash_sale(present: set[str], customer_matched: bool) -> bool:
+    """Cash purchase with no khata involved. 'Ramesh ne 500 cash diye' stays a payment."""
+    if not present & _CASH or present & (_UDHAAR | _QUESTION):
+        return False
+    paying = bool(present & (_PAYMENT_CUES | _GIVE))
+    if present & _SOLD:
+        return not (customer_matched and paying)
+    return not (customer_matched or paying or present & _PARTY_PARTICLES)
+
+
+def _as_cash_lines(lines: list[dict]) -> list[dict]:
+    # "2 kilo cheeni cash, 90 rupaye mile": the money received is that sale, not a second one.
+    if any(line["item_id"] is not None for line in lines):
+        lines = [l for l in lines if not (l["item_id"] is None and l["entry_type"] == "payment_received")]
+    return [{**line, "entry_type": "cash_sale"} for line in lines]
 
 
 def summary_focus(tokens: list[str]) -> dict:
@@ -640,6 +692,9 @@ def summary_facts(metrics: dict, focus: dict) -> dict:
     if "sales" in topics:
         facts["udhaar_likha"] = format_rupees(metrics["credit_sales_paise"])
         facts["jama_hua"] = format_rupees(metrics["payments_paise"])
+        if metrics.get("cash_sales_paise"):
+            facts["cash_bikri"] = format_rupees(metrics["cash_sales_paise"])
+            facts["kul_bikri"] = format_rupees(metrics["cash_sales_paise"] + metrics["credit_sales_paise"])
     if "margin" in topics:
         facts["margin_on_sales"] = format_rupees(metrics["margin_paise"])
         facts["costed_sales"] = format_rupees(metrics["costed_sales_paise"])
@@ -684,6 +739,8 @@ def template_summary(facts: dict) -> str:
     period = facts["period"]
     if "udhaar_likha" in facts:
         parts.append(f"{period} {facts['udhaar_likha']} ka udhaar likha gaya aur {facts['jama_hua']} jama hue.")
+    if "cash_bikri" in facts:
+        parts.append(f"Cash bikri {facts['cash_bikri']}, kul bikri {facts['kul_bikri']}.")
     if "margin_on_sales" in facts:
         if facts["costed_sales"] == "₹0":
             parts.append(f"{period} cost price wale items ki bikri nahi hui, isliye Margin on Sales nahi bana.")
@@ -765,7 +822,7 @@ _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bolpe-upstream
 _NORMALIZE_SYSTEM_PROMPT = (
     "Rewrite the shopkeeper's spoken khata command (Hindi, Hinglish or Tamil) as ONE short romanized "
     "Hinglish command, e.g. 'Ramesh Gupta ko 2 kilo cheeni udhaar, 300 rupaye jama'. Use 'udhaar' for "
-    "credit and 'jama' for payment received. Keep every name, item, quantity and amount exactly as spoken. "
+    "credit and 'jama' for payment received; for a cash purchase use 'cash sale'. Keep every name, item, quantity and amount exactly as spoken. "
     'Never add or guess numbers, items or names. Reply with JSON only: {"command": "<command>"}'
 )
 
@@ -845,12 +902,13 @@ def _chat_json(system_prompt: str, user_content: str, key: str, max_tokens: int)
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def _sarvam_tts(text: str, language: str) -> str | None:
+def _sarvam_tts(text: str, language: str, speaker: str) -> str | None:
     with _client() as client:
         response = client.post(
             f"{_SARVAM_BASE}/text-to-speech",
             headers={"api-subscription-key": config.SARVAM_API_KEY},
-            json={"text": text[:2500], "language_code": language, "model": config.SARVAM_TTS_MODEL},
+            json={"text": text[:2500], "language_code": language, "model": config.SARVAM_TTS_MODEL,
+                  "speaker": speaker},
         )
         response.raise_for_status()
         audios = response.json().get("audios")
@@ -872,8 +930,8 @@ def llm_normalize(text: str) -> str | None:
     return command[:300] if command else None
 
 
-def synthesize(text: str, language: str) -> str | None:
+def synthesize(text: str, language: str, voice_gender: str = "female") -> str | None:
     if not live_voice_enabled():
         return None
     metrics_module.incr("upstream_tts_calls")
-    return _with_deadline(_sarvam_tts, text, language)
+    return _with_deadline(_sarvam_tts, text, language, TTS_SPEAKERS[voice_gender])

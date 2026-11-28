@@ -1,10 +1,12 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.limits import MAX_AMOUNT_PAISE
+from app.limits import MAX_AMOUNT_PAISE, MAX_QUANTITY_MILLI
 
 Language = Literal["hi-IN", "ta-IN", "en-IN"]
+VoiceGender = Literal["female", "male"]
+PreferredLanguage = Literal["auto", "en-IN", "hi-IN", "ta-IN"]
 IdempotencyKey = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 Paise = Annotated[int, Field(gt=0, le=MAX_AMOUNT_PAISE)]
 
@@ -39,6 +41,36 @@ class CancelRequest(StrictModel):
 class SpeakRequest(StrictModel):
     text: str = Field(min_length=1, max_length=500)
     language: Language = "hi-IN"
+    voice_gender: VoiceGender | None = None  # defaults to the shop setting
+
+
+class ReplyRequest(StrictModel):
+    text: str = Field(min_length=1, max_length=200)
+
+
+class CashDraftRequest(StrictModel):
+    item_id: int | None = Field(default=None, gt=0)
+    quantity_milli: int | None = Field(default=None, gt=0, le=MAX_QUANTITY_MILLI)
+    amount_paise: Paise | None = None
+
+    @model_validator(mode="after")
+    def _needs_item_or_amount(self):
+        if self.item_id is None and self.amount_paise is None:
+            raise ValueError("Choose an item or enter an amount")
+        if self.item_id is None and self.quantity_milli is not None:
+            raise ValueError("Quantity needs an item")
+        return self
+
+
+class VoiceSettings(StrictModel):
+    voice_gender: VoiceGender | None = None
+    preferred_language: PreferredLanguage | None = None
+
+    @model_validator(mode="after")
+    def _needs_a_change(self):
+        if self.voice_gender is None and self.preferred_language is None:
+            raise ValueError("Nothing to change")
+        return self
 
 
 class CustomerCreate(StrictModel):

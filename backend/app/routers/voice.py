@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from app import config, database, ledger_service, limits, metrics, voice_pipeline
 from app.auth import current_shop_id
 from app.money import normalize_phone
-from app.schemas import ProcessRequest, ResolveRequest, SpeakRequest
+from app.schemas import ProcessRequest, ReplyRequest, ResolveRequest, SpeakRequest
 
 router = APIRouter(prefix="/api/voice", tags=["voice"])
 _LANGUAGES = {"hi-IN", "ta-IN", "en-IN"}
@@ -75,6 +75,8 @@ def process_audio(
             prompt=(voice_pipeline.RETRY_PROMPT + " ya text likhiye") if live
             else "Demo Voice Mode: text ya preset chip use karein",
         )
+        with database.connect() as conn:
+            result = ledger_service.with_voice_fields(conn, shop_id, result, language)
         return _record(result, started)
 
     transcript, confidence = stt
@@ -99,9 +101,19 @@ def resolve(body: ResolveRequest, shop_id: int = Depends(current_shop_id)) -> di
         )
 
 
+@router.post("/confirm-reply")
+def confirm_reply(body: ReplyRequest) -> dict:
+    """Hands-free answer to the confirmation pop-up. Classifies only; writes nothing."""
+    return {"decision": voice_pipeline.confirm_reply(body.text)}
+
+
 @router.post("/speak")
-def speak(body: SpeakRequest) -> dict:
-    audio = voice_pipeline.synthesize(body.text, body.language)
+def speak(body: SpeakRequest, shop_id: int = Depends(current_shop_id)) -> dict:
+    gender = body.voice_gender
+    if gender is None:
+        with database.connect() as conn:
+            gender = ledger_service.voice_preferences(conn, shop_id)["voice_gender"]
+    audio = voice_pipeline.synthesize(body.text, body.language, gender)
     if audio is None:
         return {"fallback": "browser", "audio_base64": None, "content_type": None}
     return {"fallback": None, "audio_base64": audio, "content_type": "audio/wav"}

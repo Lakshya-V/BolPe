@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 from fastapi import HTTPException
 
-from app import ledger_store, limits, metrics, timeutil, voice_pipeline
+from app import ledger_store, limits, metrics, timeutil, voice_commands, voice_pipeline
 from app.database import write_tx
 from app.money import UNIT_LABEL, format_qty, format_rupees, line_amount
 
@@ -61,9 +61,45 @@ def customer_view(customer: dict) -> dict:
     }
 
 
+# ---------------------------------------------------------------- voice preferences
+
+CASH_LABEL = "Cash Sale"
+
+
+def voice_preferences(conn: sqlite3.Connection, shop_id: int) -> dict:
+    row = conn.execute(
+        "SELECT voice_gender, preferred_language FROM shops WHERE id = ?", (shop_id,)).fetchone()
+    return dict(row)
+
+
+def update_voice_settings(conn: sqlite3.Connection, shop_id: int, changes: dict) -> dict:
+    """Only voice_gender / preferred_language can be written here. Never the PIN."""
+    with write_tx(conn):
+        for column in ("voice_gender", "preferred_language"):  # fixed names; values are parameterized
+            if changes.get(column) is not None:
+                conn.execute(f"UPDATE shops SET {column} = ? WHERE id = ?", (changes[column], shop_id))
+    return voice_preferences(conn, shop_id)
+
+
+def with_voice_fields(conn: sqlite3.Connection, shop_id: int, response: dict, detected: str) -> dict:
+    """Add the reply language, voice, and the text to read aloud."""
+    prefs = voice_preferences(conn, shop_id)
+    preferred = prefs["preferred_language"]
+    language = detected if preferred == "auto" else preferred
+    response.update(reply_language=language, voice_gender=prefs["voice_gender"])
+    response["speech_text"] = voice_commands.speech_text(response, language)
+    return response
+
+
 # ---------------------------------------------------------------- voice entry point
 
 def handle_utterance(conn: sqlite3.Connection, shop_id: int, text: str, confidence: float) -> dict:
+    detected = voice_commands.detect_language(text)
+    result = _interpret(conn, shop_id, text, confidence, detected)
+    return with_voice_fields(conn, shop_id, result, detected)
+
+
+def _interpret(conn: sqlite3.Connection, shop_id: int, text: str, confidence: float, detected: str) -> dict:
     customers, items = load_catalog(conn, shop_id)
     parsed = voice_pipeline.parse_utterance(text, customers, items, confidence)
     if parsed.intent == "unknown" and parsed.confidence >= limits.RETRY_CONFIDENCE and voice_pipeline.llm_available():
@@ -81,9 +117,13 @@ def handle_utterance(conn: sqlite3.Connection, shop_id: int, text: str, confiden
 
     by_id = {c["id"]: c for c in customers}
     intent = parsed.intent
+    if intent in voice_pipeline.COMMAND_INTENTS:
+        return _command_answer(conn, shop_id, intent, parsed.command or {}, response)
+
     if intent in voice_pipeline.LEDGER_INTENTS:
         draft = {
             "intent": intent,
+            "detected_language": detected,
             "lines": parsed.lines,
             "candidate_ids": parsed.customer_ids,
             "customer_id": parsed.customer_ids[0] if len(parsed.customer_ids) == 1 else None,
@@ -92,11 +132,7 @@ def handle_utterance(conn: sqlite3.Connection, shop_id: int, text: str, confiden
             "customer_phone": None,
             "amount_overrides": {},
         }
-        with write_tx(conn):  # rates are read and snapshotted atomically
-            result = resolve_draft(conn, shop_id, draft, parsed.confidence)
-            _snapshot_preview(draft, result)
-            result["idempotency_key"] = _insert_pending(conn, shop_id, draft)
-        return result
+        return _save_new_draft(conn, shop_id, draft, parsed.confidence)
 
     if intent in ("balance_query", "send_reminder"):
         matches = [by_id[i] for i in parsed.customer_ids if i in by_id]
@@ -106,7 +142,7 @@ def handle_utterance(conn: sqlite3.Connection, shop_id: int, text: str, confiden
             if intent == "send_reminder":
                 # Keep the intent server-side so /api/voice/resolve returns the reminder.
                 draft = {"intent": intent, "lines": [], "candidate_ids": [c["id"] for c in matches],
-                         "customer_id": None}
+                         "customer_id": None, "detected_language": detected}
                 with write_tx(conn):
                     response["idempotency_key"] = _insert_pending(conn, shop_id, draft)
             return response
@@ -166,7 +202,57 @@ def _empty_response(intent: str, confidence: float) -> dict:
         "answer": None,
         "reminder": None,
         "undo_group_id": None,
+        "navigate_to": None,
+        "settings_update": None,
+        "export_csv": False,
+        "reply_language": None,
+        "voice_gender": None,
+        "speech_text": None,
     }
+
+
+_TAB_LABELS = {"home": "Home", "customers": "Customers", "analytics": "Analytics", "settings": "Settings"}
+
+
+def _command_answer(conn: sqlite3.Connection, shop_id: int, intent: str, payload: dict, response: dict) -> dict:
+    response["status"] = "action"
+    if intent == "navigate":
+        response.update(navigate_to=payload["tab"], prompt=f"{_TAB_LABELS[payload['tab']]} khol rahe hain")
+    elif intent == "set_voice":
+        update_voice_settings(conn, shop_id, payload)
+        response.update(settings_update=payload, prompt="Voice setting badal di")
+    elif intent == "export_csv":
+        # The download itself still needs the PIN (server-checked); voice only opens the PIN pop-up.
+        response.update(export_csv=True, prompt="CSV download ke liye PIN daaliye")
+    else:
+        response["prompt"] = "PIN voice se nahi badal sakte. Settings mein jaakar badlein."
+    return response
+
+
+def _save_new_draft(conn: sqlite3.Connection, shop_id: int, draft: dict, confidence: float) -> dict:
+    with write_tx(conn):  # rates are read and snapshotted atomically
+        result = resolve_draft(conn, shop_id, draft, confidence)
+        _snapshot_preview(draft, result)
+        result["idempotency_key"] = _insert_pending(conn, shop_id, draft)
+    return result
+
+
+def create_cash_draft(conn: sqlite3.Connection, shop_id: int, *, item_id: int | None,
+                      quantity_milli: int | None, amount_paise: int | None) -> dict:
+    """The tap-based "+ Cash Sale" fallback: same preview and commit path as voice."""
+    if item_id is not None and conn.execute(
+            "SELECT 1 FROM items WHERE id = ? AND shop_id = ?", (item_id, shop_id)).fetchone() is None:
+        raise HTTPException(status_code=404, detail="Item not found")
+    draft = {
+        "intent": "cash_sale",
+        "detected_language": "hi-IN",
+        "lines": [{"entry_type": "cash_sale", "item_id": item_id,
+                   "quantity_milli": quantity_milli if item_id is not None else None,
+                   "amount_paise": amount_paise}],
+        "candidate_ids": [], "customer_id": None, "new_customer_name": None,
+        "create_customer": False, "customer_phone": None, "amount_overrides": {},
+    }
+    return with_voice_fields(conn, shop_id, _save_new_draft(conn, shop_id, draft, 1.0), "hi-IN")
 
 
 def _option(customer: dict) -> dict:
@@ -218,7 +304,7 @@ def resolve_draft(conn: sqlite3.Connection, shop_id: int, draft: dict, confidenc
     items_by_id = {i["id"]: i for i in items}
     response = _empty_response(draft["intent"], confidence)
 
-    lines, missing, sales, payments = [], [], 0, 0
+    lines, missing, sales, payments, cash = [], [], 0, 0, 0
     for index, line in enumerate(draft["lines"]):
         override = draft["amount_overrides"].get(str(index))
         if line["item_id"] is not None:
@@ -236,7 +322,8 @@ def resolve_draft(conn: sqlite3.Connection, shop_id: int, draft: dict, confidenc
                 missing.append(index)
             qty_text = f"{format_qty(quantity)} {UNIT_LABEL[item['unit']]} " if quantity else ""
             lines.append({
-                "index": index, "entry_type": "credit_sale", "item_id": item["id"], "item_name": item["name"],
+                "index": index, "entry_type": line["entry_type"], "item_id": item["id"],
+                "item_name": item["name"],
                 "quantity_milli": quantity, "unit": item["unit"], "amount_paise": amount,
                 "estimated_cost_paise": cost, "needs_amount": amount is None, "rate_paise": rate_used,
                 "description": f"{qty_text}{item['name']}",
@@ -247,15 +334,31 @@ def resolve_draft(conn: sqlite3.Connection, shop_id: int, draft: dict, confidenc
                 "index": index, "entry_type": line["entry_type"], "item_id": None, "item_name": None,
                 "quantity_milli": None, "unit": None, "amount_paise": amount, "estimated_cost_paise": None,
                 "needs_amount": False, "rate_paise": None,
-                "description": "Payment" if line["entry_type"] == "payment_received" else "Saman",
+                "description": {"payment_received": "Payment", "cash_sale": CASH_LABEL}.get(
+                    line["entry_type"], "Saman"),
             })
         if amount:
             if line["entry_type"] == "payment_received":
                 payments += amount
+            elif line["entry_type"] == "cash_sale":
+                cash += amount
             else:
                 sales += amount
-    response.update(lines=lines, missing_amount_lines=missing,
-                    totals={"credit_sale_paise": sales, "payment_paise": payments})
+    totals = {"credit_sale_paise": sales, "payment_paise": payments}
+    if draft["intent"] == "cash_sale":
+        totals["cash_sale_paise"] = cash
+    response.update(lines=lines, missing_amount_lines=missing, totals=totals)
+
+    if draft["intent"] == "cash_sale":  # no customer, no balance
+        if not lines:
+            response.update(status="retry", prompt=voice_pipeline.RETRY_PROMPT)
+        elif missing:
+            response.update(status="needs_amount", prompt=_needs_amount_prompt(lines[missing[0]]))
+        else:
+            summary = ", ".join(_line_phrase(line) for line in lines)
+            response.update(status="ready",
+                            prompt=f"Cash Sale — No Udhaar: {summary}. {voice_pipeline.CONFIRM_PROMPT}")
+        return response
 
     customer = get_customer(conn, shop_id, draft["customer_id"]) if draft.get("customer_id") else None
     if customer is None and not draft.get("create_customer"):
@@ -279,8 +382,7 @@ def resolve_draft(conn: sqlite3.Connection, shop_id: int, draft: dict, confidenc
         response["new_customer_name"] = name
 
     if missing:
-        item_name = lines[missing[0]]["item_name"]
-        response.update(status="needs_amount", prompt=f"{item_name} ka rate save nahi hai—kitne rupaye likhne hain?")
+        response.update(status="needs_amount", prompt=_needs_amount_prompt(lines[missing[0]]))
         return response
 
     projected = balance + sales - payments
@@ -296,8 +398,14 @@ def resolve_draft(conn: sqlite3.Connection, shop_id: int, draft: dict, confidenc
     return response
 
 
+def _needs_amount_prompt(line: dict) -> str:
+    return f"{line['item_name']} ka rate save nahi hai—kitne rupaye likhne hain?"
+
+
 def _line_phrase(line: dict) -> str:
     amount = format_rupees(line["amount_paise"])
+    if line["entry_type"] == "cash_sale":
+        return f"{line['description']} {amount}" if line["item_id"] is not None else f"{amount} cash"
     if line["entry_type"] == "payment_received":
         return f"{amount} jama"
     if line["item_id"] is not None:
@@ -336,7 +444,10 @@ def apply_resolution(conn: sqlite3.Connection, shop_id: int, key: str, *, custom
                 raise HTTPException(status_code=404, detail="Customer not found")
             result = _reminder_answer(conn, shop_id, customer, _empty_response("send_reminder", 1.0))
             result["idempotency_key"] = key
-            return result  # read-only: nothing to commit
+            # read-only: nothing to commit
+            return with_voice_fields(conn, shop_id, result, draft.get("detected_language", "hi-IN"))
+        if draft["intent"] == "cash_sale" and (customer_id is not None or create_customer):
+            raise HTTPException(status_code=422, detail="A cash sale has no customer")
         if customer_id is not None:
             if get_customer(conn, shop_id, customer_id) is None:
                 raise HTTPException(status_code=404, detail="Customer not found")
@@ -356,7 +467,7 @@ def apply_resolution(conn: sqlite3.Connection, shop_id: int, key: str, *, custom
             (json.dumps(draft), timeutil.to_iso(timeutil.now_utc()), row["id"], shop_id),
         )
     result["idempotency_key"] = key
-    return result
+    return with_voice_fields(conn, shop_id, result, draft.get("detected_language", "hi-IN"))
 
 
 # ---------------------------------------------------------------- commit / cancel / undo
@@ -388,7 +499,9 @@ def commit(conn: sqlite3.Connection, shop_id: int, key: str, acknowledge_advance
             raise HTTPException(status_code=409, detail={"code": "advance_confirmation_required",
                                                          "advance_warning": resolved["advance_warning"],
                                                          "advance_paise": resolved["advance_paise"]})
-        if draft.get("create_customer"):
+        if draft["intent"] == "cash_sale":
+            customer_id = None
+        elif draft.get("create_customer"):
             now_iso = timeutil.to_iso(now)
             customer_id = conn.execute(
                 """INSERT INTO customers (shop_id, name, phone, created_at, updated_at)
@@ -399,7 +512,8 @@ def commit(conn: sqlite3.Connection, shop_id: int, key: str, acknowledge_advance
             customer_id = draft["customer_id"]
         rows = [{
             "entry_type": line["entry_type"],
-            "amount_paise": line["amount_paise"] if line["entry_type"] == "credit_sale" else -line["amount_paise"],
+            "amount_paise": (-line["amount_paise"] if line["entry_type"] == "payment_received"
+                             else line["amount_paise"]),
             "item_id": line["item_id"],
             "quantity_milli": line["quantity_milli"],
             "estimated_cost_paise": line["estimated_cost_paise"],
@@ -449,10 +563,16 @@ def undo(conn: sqlite3.Connection, shop_id: int, group_id: str) -> dict:
         if now - committed_at > timedelta(seconds=limits.UNDO_WINDOW_SECONDS):
             raise HTTPException(status_code=409, detail=f"Undo ka samay ({limits.UNDO_WINDOW_SECONDS} second) nikal gaya")
         reversal_group, customer_id = ledger_store.reverse_group(conn, shop_id, group_id, now)
-        customer = get_customer(conn, shop_id, customer_id, include_deleted=True)
+        customer = _group_customer(conn, shop_id, customer_id)
     metrics.incr("ledger_undos")
     return {"undone_group_id": group_id, "reversal_group_id": reversal_group,
-            "customer": customer_view(customer), "balance_paise": customer["balance_paise"]}
+            "customer": customer, "balance_paise": customer["balance_paise"] if customer else None}
+
+
+def _group_customer(conn: sqlite3.Connection, shop_id: int, customer_id: int | None) -> dict | None:
+    if customer_id is None:  # cash sale
+        return None
+    return customer_view(get_customer(conn, shop_id, customer_id, include_deleted=True))
 
 
 def latest_undoable_group(conn: sqlite3.Connection, shop_id: int) -> str | None:
@@ -474,14 +594,14 @@ def _group_result(conn: sqlite3.Connection, shop_id: int, group_id: str, replaye
         """SELECT id, customer_id, entry_type, amount_paise, item_id, quantity_milli, estimated_cost_paise,
                   description, created_at FROM ledger_entries
            WHERE shop_id = ? AND group_id = ? ORDER BY id""", (shop_id, group_id))]
-    customer = get_customer(conn, shop_id, entries[0]["customer_id"], include_deleted=True)
+    customer = _group_customer(conn, shop_id, entries[0]["customer_id"])
     committed_at = timeutil.parse_iso(entries[0]["created_at"])
     return {
         "group_id": group_id,
         "replayed": replayed,
         "entries": entries,
-        "customer": customer_view(customer),
-        "balance_paise": customer["balance_paise"],
+        "customer": customer,
+        "balance_paise": customer["balance_paise"] if customer else None,
         "undo_expires_at": timeutil.to_iso(committed_at + timedelta(seconds=limits.UNDO_WINDOW_SECONDS)),
     }
 
@@ -540,6 +660,7 @@ def summary_metrics(conn: sqlite3.Connection, shop_id: int, period: str) -> dict
     overdue = stats["top_overdue_customers"]
     return {
         "credit_sales_paise": window["credit_sales_paise"],
+        "cash_sales_paise": window["cash_sales_paise"],
         "payments_paise": window["payments_paise"],
         "costed_sales_paise": window["costed_sales_paise"],
         "margin_paise": window["costed_sales_paise"] - window["estimated_cost_paise"],
@@ -629,9 +750,11 @@ def analytics_summary(conn: sqlite3.Connection, shop_id: int) -> dict:
         row = conn.execute(
             """SELECT COALESCE(SUM(credit_sales_paise), 0) AS s, COALESCE(SUM(payments_paise), 0) AS p,
                       COALESCE(SUM(costed_sales_paise), 0) AS cs, COALESCE(SUM(estimated_cost_paise), 0) AS c,
-                      COALESCE(SUM(entry_count), 0) AS n
+                      COALESCE(SUM(entry_count), 0) AS n, COALESCE(SUM(cash_sales_paise), 0) AS cash
                FROM daily_summaries WHERE shop_id = ? AND day >= ?""", (shop_id, start)).fetchone()
-        return {"credit_sales_paise": row["s"], "payments_paise": row["p"], "costed_sales_paise": row["cs"],
+        return {"credit_sales_paise": row["s"], "cash_sales_paise": row["cash"],
+                "total_sales_paise": row["s"] + row["cash"],
+                "payments_paise": row["p"], "costed_sales_paise": row["cs"],
                 "estimated_cost_paise": row["c"], "entry_count": row["n"]}
 
     balances = conn.execute(
@@ -661,7 +784,8 @@ def analytics_summary(conn: sqlite3.Connection, shop_id: int) -> dict:
             "costed_sales_paise": month["costed_sales_paise"],
             "estimated_cost_paise": month["estimated_cost_paise"],
             "margin_paise": month["costed_sales_paise"] - month["estimated_cost_paise"],
-            "note": "Only items with a saved cost price. Udhaar is unpaid credit, not cash profit.",
+            "note": "Cash and udhaar sales of items with a saved cost price. "
+                    "Udhaar is unpaid credit, so this is not cash profit.",
         },
         "top_items": top_items,
     }

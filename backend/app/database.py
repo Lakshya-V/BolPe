@@ -5,6 +5,7 @@ of what the customer owes:
   credit_sale       > 0  (customer owes more)
   payment_received  < 0  (customer owes less)
   reversal          = -(original amount), linked by reversal_of_id
+  cash_sale         > 0  (paid on the spot; customer_id is NULL, so no balance moves)
 So `customers.balance_paise == SUM(ledger_entries.amount_paise)` for every customer,
 and a negative balance is an advance.
 """
@@ -23,6 +24,9 @@ CREATE TABLE IF NOT EXISTS shops (
     owner_name TEXT NOT NULL,
     pin_hash TEXT NOT NULL,
     upi_id TEXT,
+    voice_gender TEXT NOT NULL DEFAULT 'female' CHECK (voice_gender IN ('female', 'male')),
+    preferred_language TEXT NOT NULL DEFAULT 'auto'
+        CHECK (preferred_language IN ('auto', 'en-IN', 'hi-IN', 'ta-IN')),
     failed_pin_attempts INTEGER NOT NULL DEFAULT 0,
     pin_locked_until TEXT,
     created_at TEXT NOT NULL
@@ -66,32 +70,12 @@ CREATE TABLE IF NOT EXISTS pending_entries (
     updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS ledger_entries (
-    id INTEGER PRIMARY KEY,
-    shop_id INTEGER NOT NULL REFERENCES shops(id),
-    customer_id INTEGER NOT NULL REFERENCES customers(id),
-    group_id TEXT NOT NULL,
-    entry_type TEXT NOT NULL CHECK (entry_type IN ('credit_sale', 'payment_received', 'reversal')),
-    amount_paise INTEGER NOT NULL,
-    item_id INTEGER REFERENCES items(id),
-    quantity_milli INTEGER,
-    estimated_cost_paise INTEGER,
-    description TEXT NOT NULL DEFAULT '',
-    reversal_of_id INTEGER UNIQUE REFERENCES ledger_entries(id),
-    created_at TEXT NOT NULL,
-    CHECK (
-        (entry_type = 'credit_sale' AND amount_paise > 0 AND reversal_of_id IS NULL)
-        OR (entry_type = 'payment_received' AND amount_paise < 0 AND reversal_of_id IS NULL)
-        OR (entry_type = 'reversal' AND amount_paise <> 0 AND reversal_of_id IS NOT NULL)
-    )
-);
-CREATE INDEX IF NOT EXISTS ledger_customer ON ledger_entries(shop_id, customer_id, created_at);
-CREATE INDEX IF NOT EXISTS ledger_group ON ledger_entries(shop_id, group_id);
 
 CREATE TABLE IF NOT EXISTS daily_summaries (
     shop_id INTEGER NOT NULL REFERENCES shops(id),
     day TEXT NOT NULL,
     credit_sales_paise INTEGER NOT NULL DEFAULT 0,
+    cash_sales_paise INTEGER NOT NULL DEFAULT 0,
     payments_paise INTEGER NOT NULL DEFAULT 0,
     costed_sales_paise INTEGER NOT NULL DEFAULT 0,
     estimated_cost_paise INTEGER NOT NULL DEFAULT 0,
@@ -110,6 +94,50 @@ CREATE TABLE IF NOT EXISTS item_stats (
     PRIMARY KEY (shop_id, item_id)
 );
 """
+
+LEDGER_TABLE = """
+CREATE TABLE IF NOT EXISTS {name} (
+    id INTEGER PRIMARY KEY,
+    shop_id INTEGER NOT NULL REFERENCES shops(id),
+    customer_id INTEGER REFERENCES customers(id),
+    group_id TEXT NOT NULL,
+    entry_type TEXT NOT NULL
+        CHECK (entry_type IN ('credit_sale', 'payment_received', 'cash_sale', 'reversal')),
+    amount_paise INTEGER NOT NULL,
+    item_id INTEGER REFERENCES items(id),
+    quantity_milli INTEGER,
+    estimated_cost_paise INTEGER,
+    description TEXT NOT NULL DEFAULT '',
+    reversal_of_id INTEGER UNIQUE REFERENCES ledger_entries(id),
+    created_at TEXT NOT NULL,
+    CHECK (
+        (entry_type = 'credit_sale' AND amount_paise > 0 AND reversal_of_id IS NULL
+            AND customer_id IS NOT NULL)
+        OR (entry_type = 'payment_received' AND amount_paise < 0 AND reversal_of_id IS NULL
+            AND customer_id IS NOT NULL)
+        OR (entry_type = 'cash_sale' AND amount_paise > 0 AND reversal_of_id IS NULL
+            AND customer_id IS NULL)
+        OR (entry_type = 'reversal' AND amount_paise <> 0 AND reversal_of_id IS NOT NULL)
+    )
+)
+"""
+
+LEDGER_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS ledger_customer ON ledger_entries(shop_id, customer_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS ledger_group ON ledger_entries(shop_id, group_id)",
+)
+_LEDGER_COLUMNS = (
+    "id, shop_id, customer_id, group_id, entry_type, amount_paise, item_id, quantity_milli, "
+    "estimated_cost_paise, description, reversal_of_id, created_at"
+)
+_ADDED_COLUMNS = (
+    ("customers", "last_reminded_at", "TEXT"),
+    ("shops", "voice_gender",
+     "TEXT NOT NULL DEFAULT 'female' CHECK (voice_gender IN ('female', 'male'))"),
+    ("shops", "preferred_language",
+     "TEXT NOT NULL DEFAULT 'auto' CHECK (preferred_language IN ('auto', 'en-IN', 'hi-IN', 'ta-IN'))"),
+    ("daily_summaries", "cash_sales_paise", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 
 @contextmanager
@@ -141,9 +169,37 @@ def write_tx(connection: sqlite3.Connection) -> Generator[sqlite3.Connection]:
 
 def _migrate(connection: sqlite3.Connection) -> None:
     """Additive column migrations for databases created by earlier builds."""
-    columns = {row["name"] for row in connection.execute("PRAGMA table_info(customers)")}
-    if "last_reminded_at" not in columns:
-        connection.execute("ALTER TABLE customers ADD COLUMN last_reminded_at TEXT")
+    for table, column, definition in _ADDED_COLUMNS:  # fixed identifiers, no user input
+        if column not in {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def _rebuild_ledger_for_cash_sales(connection: sqlite3.Connection) -> None:
+    """SQLite cannot alter NOT NULL / CHECK, so copy the ledger into the new table shape.
+
+    Follows SQLite's documented rebuild procedure; every row and id is preserved.
+    """
+    def needs_rebuild() -> bool:
+        row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ledger_entries'").fetchone()
+        return "'cash_sale'" not in row["sql"]
+
+    if not needs_rebuild():
+        return
+    connection.execute("PRAGMA foreign_keys=OFF;")  # only settable outside a transaction
+    try:
+        with write_tx(connection):
+            if needs_rebuild():
+                connection.execute(LEDGER_TABLE.format(name="ledger_entries_new"))
+                connection.execute(
+                    f"INSERT INTO ledger_entries_new ({_LEDGER_COLUMNS}) "
+                    f"SELECT {_LEDGER_COLUMNS} FROM ledger_entries")
+                connection.execute("DROP TABLE ledger_entries")
+                connection.execute("ALTER TABLE ledger_entries_new RENAME TO ledger_entries")
+                if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise sqlite3.IntegrityError("ledger migration would break foreign keys")
+    finally:
+        connection.execute("PRAGMA foreign_keys=ON;")
 
 
 def initialize_db() -> None:
@@ -151,6 +207,10 @@ def initialize_db() -> None:
 
     with connect() as connection:
         connection.executescript(SCHEMA)
+        connection.execute(LEDGER_TABLE.format(name="ledger_entries"))
+        _rebuild_ledger_for_cash_sales(connection)
+        for statement in LEDGER_INDEXES:
+            connection.execute(statement)
         with write_tx(connection):
             _migrate(connection)
             if connection.execute("SELECT 1 FROM shops LIMIT 1").fetchone() is None:

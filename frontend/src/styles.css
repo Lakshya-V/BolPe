@@ -275,6 +275,7 @@ input:focus, select:focus { border-color: var(--green); outline: none; box-shado
 .toast {
   position: absolute; left: 16px; right: 16px; bottom: 76px; z-index: 40; padding: 12px 14px; border-radius: 12px;
   background: var(--ink); color: var(--cream); font-size: 0.88rem; box-shadow: var(--shadow); animation: rise 0.2s ease;
+  pointer-events: none; /* a notification must never swallow taps on the mic or Send */
 }
 .toast-warn { background: var(--amber); color: #1F1A0E; }
 .toast-error { background: var(--crimson); }
@@ -367,3 +368,21 @@ input:focus, select:focus { border-color: var(--green); outline: none; box-shado
 .check { display: flex; gap: 8px; align-items: center; font-size: 0.85rem; font-weight: 500; }
 .check input { width: 20px; min-height: 20px; height: 20px; }
 .settings select { margin-top: 4px; }
+
+/* ---------- Voice-first additions ---------- */
+.cash-btn { margin-bottom: 4px; }
+.cash-who strong { color: var(--green); }
+.ear { margin: 12px 0 0; font-size: 0.82rem; text-align: center; color: var(--muted); }
+.ear-listening { color: var(--crimson); font-weight: 600; }
+.actions .btn.mic-reply { flex: 0 0 52px; padding: 0; }
+.voice-fab {
+  position: absolute; right: 16px; bottom: calc(70px + env(safe-area-inset-bottom)); z-index: 20;
+  width: 54px; height: 54px; border-radius: 50%; border: 0; cursor: pointer;
+  background: var(--green); color: var(--cream); display: grid; place-items: center;
+  box-shadow: 0 8px 20px rgba(52, 75, 56, 0.4);
+}
+.customers, .analytics, .settings { padding-bottom: 56px; } /* keep content clear of the floating mic */
+.seg-wide { margin-bottom: 12px; }
+.seg-wide button { flex: 1; min-height: 40px; font-size: 0.9rem; }
+.voice-language { margin-bottom: 8px; }
+.total-card strong { display: block; font-size: 1.8rem; color: var(--green); margin-bottom: 8px; }

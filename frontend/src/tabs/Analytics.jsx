@@ -47,6 +47,13 @@ export default function Analytics({ refreshKey, notify }) {
         </div>
       </div>
 
+      <section className="card total-card">
+        <h2>Total Sales · {WINDOWS.find((w) => w.id === windowId).label}</h2>
+        <strong>{rupees(win.total_sales_paise)}</strong>
+        <Meter label="Cash bikri" value={win.cash_sales_paise} max={Math.max(win.total_sales_paise, 1)} tone="in" />
+        <Meter label="Udhaar bikri" value={win.credit_sales_paise} max={Math.max(win.total_sales_paise, 1)} tone="green" />
+      </section>
+
       <section className="card">
         <div className="card-head">
           <h2>Udhaar vs Vasooli</h2>

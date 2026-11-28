@@ -22,6 +22,8 @@ export default function App() {
   const [refreshKey, setRefreshKey] = useState(0);
   const [toast, setToast] = useState(null);
   const [pinRequest, setPinRequest] = useState(null);
+  const [voiceRequest, setVoiceRequest] = useState(null);
+  const clearVoiceRequest = useCallback(() => setVoiceRequest(null), []);
   const pinCache = useRef(null);
 
   const notify = useCallback((message, tone = "info") => setToast({ message, tone, id: Date.now() }), []);
@@ -60,7 +62,10 @@ export default function App() {
     }
   }, []);
 
-  const shared = { health, settings, refreshKey, refresh, notify, withPin, forgetPin, goTo: setTab };
+  const shared = {
+    health, settings, refreshKey, refresh, notify, withPin, forgetPin, goTo: setTab,
+    voiceRequest, onVoiceRequestHandled: clearVoiceRequest,
+  };
   const Active = TABS.find((t) => t.id === tab).Component;
 
   return (
@@ -69,6 +74,13 @@ export default function App() {
       <main className="screen" key={tab}>
         <Active {...shared} />
       </main>
+
+      {tab !== "home" && (
+        <button type="button" className="voice-fab" aria-label="Bolkar command dijiye"
+          onClick={() => { setVoiceRequest(Date.now()); setTab("home"); }}>
+          <Icon name="mic" size={26} />
+        </button>
+      )}
 
       <nav className="tabbar" aria-label="Main">
         {TABS.map((t) => (
