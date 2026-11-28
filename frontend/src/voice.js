@@ -136,61 +136,84 @@ function loadVoices() {
   return voicesPromise;
 }
 
-if (typeof window !== "undefined") window.speechSynthesis?.getVoices(); // warm-up
+if (typeof window !== "undefined") window.speechSynthesis?.getVoices(); // warm-up the fallback voice
 
 let sequence = 0; // only the newest utterance may be cancelled by its owner
-let currentAudio = null;
+let player = null; // one shared <audio> element, so two clips can never play at once
+const FETCH_LIMIT_MS = 4500; // the server gives up after 3 s (neural) or 2.5 s (Sarvam)
 
+/** Pause and rewind any clip, and silence the browser voice. */
 function stopPlayback() {
   window.speechSynthesis?.cancel();
-  currentAudio?.pause();
-  currentAudio = null;
+  if (!player) return;
+  player.onended = null;
+  player.onerror = null;
+  player.onpause = null;
+  player.pause();
+  try {
+    player.currentTime = 0;
+  } catch {
+    /* nothing loaded yet */
+  }
+}
+
+/** Stop whatever is being said, e.g. before the microphone opens. */
+export function stopSpeaking() {
+  sequence += 1;
+  stopPlayback();
+}
+
+function fetchSpeech(body) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("speech timeout")), FETCH_LIMIT_MS);
+  });
+  return Promise.race([api("/api/voice/speak", { method: "POST", body }), timeout])
+    .finally(() => clearTimeout(timer));
 }
 
 /**
- * Speak a prompt: Sarvam TTS when live, otherwise a browser Indian voice.
+ * Speak a prompt. The server returns neural audio (edge-tts in demo mode, Sarvam when live);
+ * if it can't, a browser Indian voice is used.
  * Returns { done, cancel }. `done` resolves true only if speech finished uninterrupted.
  */
-export function speak(text, { lang = "hi-IN", gender = "female", live = false } = {}) {
+export function speak(text, { lang = "hi-IN", gender = "female" } = {}) {
   const mine = ++sequence;
+  stopPlayback(); // never overlap or queue behind an older sentence
   let settle;
   const done = new Promise((resolve) => {
     settle = resolve;
   });
   const stale = () => mine !== sequence;
   const cancel = () => {
-    if (!stale()) {
-      sequence += 1;
-      stopPlayback();
-    }
+    if (!stale()) stopSpeaking();
     settle(false);
   };
 
   (async () => {
     if (!text) return settle(true);
-    stopPlayback(); // never queue behind an older sentence
-    if (live) {
-      try {
-        const result = await api("/api/voice/speak", {
-          method: "POST", body: { text, language: lang, voice_gender: gender },
-        });
-        if (stale()) return settle(false);
-        if (result.audio_base64) {
-          const audio = new Audio(`data:${result.content_type};base64,${result.audio_base64}`);
-          currentAudio = audio;
-          audio.onended = () => settle(!stale());
-          audio.onerror = () => settle(!stale());
-          audio.onpause = () => !audio.ended && settle(false);
-          await audio.play();
-          return undefined;
-        }
-      } catch {
-        /* fall through to the browser voice */
+    try {
+      const result = await fetchSpeech({ text: text.slice(0, 500), language: lang, voice_gender: gender });
+      if (stale()) return settle(false);
+      if (result.audio_base64) {
+        stopPlayback();
+        player ??= new Audio();
+        player.src = `data:${result.content_type};base64,${result.audio_base64}`;
+        player.onended = () => settle(!stale());
+        player.onerror = () => settle(!stale()); // never leave the hands-free mic waiting
+        player.onpause = () => !player.ended && settle(false);
+        await player.play();
+        if (stale()) settle(false);
+        return undefined;
       }
+    } catch {
+      /* no server audio, or autoplay was blocked: fall through to the browser voice */
     }
+    if (stale()) return settle(false);
+    stopPlayback();
     const synth = window.speechSynthesis;
     if (!synth) return settle(true);
-    // Demo mode speaks Hinglish with a Hindi voice, everything else (incl. Tamil) in Indian English.
+    // The browser fallback speaks Hinglish with a Hindi voice, everything else in Indian English.
     const target = lang === "hi-IN" ? "hi-IN" : "en-IN";
     const { voice, genderMatched } = pickVoice(await loadVoices(), target, gender);
     if (stale()) return settle(false);

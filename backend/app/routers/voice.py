@@ -2,7 +2,7 @@ import time
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 
-from app import config, database, ledger_service, limits, metrics, voice_pipeline
+from app import config, database, ledger_service, limits, metrics, neural_tts, voice_pipeline
 from app.auth import current_shop_id
 from app.money import normalize_phone
 from app.schemas import ProcessRequest, ReplyRequest, ResolveRequest, SpeakRequest
@@ -113,7 +113,10 @@ def speak(body: SpeakRequest, shop_id: int = Depends(current_shop_id)) -> dict:
     if gender is None:
         with database.connect() as conn:
             gender = ledger_service.voice_preferences(conn, shop_id)["voice_gender"]
-    audio = voice_pipeline.synthesize(body.text, body.language, gender)
+    if voice_pipeline.live_voice_enabled():
+        audio, content_type = voice_pipeline.synthesize(body.text, body.language, gender), "audio/wav"
+    else:  # demo mode: Indian neural voice, no API key
+        audio, content_type = neural_tts.synthesize(body.text, body.language, gender), "audio/mpeg"
     if audio is None:
         return {"fallback": "browser", "audio_base64": None, "content_type": None}
-    return {"fallback": None, "audio_base64": audio, "content_type": "audio/wav"}
+    return {"fallback": None, "audio_base64": audio, "content_type": content_type}

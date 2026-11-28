@@ -8,7 +8,8 @@ import re
 import sqlite3
 from urllib.parse import quote
 
-TEMPLATES = ("festival", "weekend", "new_stock")
+TEMPLATES = ("festival", "weekend", "new_stock", "item")
+_PERCENT_ONLY = re.compile(r"(\d{1,2})\s*%(?:\s*(?:off|discount))?", re.IGNORECASE)
 # The fictional numbers used by the demo seed (see app/seed.py).
 _TEST_PHONE = re.compile(r"^9190000000(0[1-9]|1[0-2])$")
 
@@ -25,30 +26,50 @@ def clean_text(value: str | None) -> str | None:
     return text or None
 
 
+def _discount_phrase(discount_text: str | None, discount_percent: int | None, english: bool) -> str | None:
+    """The shopkeeper's own words; a bare percentage is completed ("10%" -> "10% discount")."""
+    word = "off" if english else "discount"
+    text = clean_text(discount_text)
+    if text:
+        percent = _PERCENT_ONLY.fullmatch(text)
+        return f"{percent.group(1)}% {word}" if percent else text
+    return f"{discount_percent}% {word}" if discount_percent else None
+
+
 def build_message(shop_name: str, customer_name: str, *, template: str, occasion: str | None,
-                  discount_percent: int | None, item_name: str | None, language: str) -> str:
+                  discount_percent: int | None, item_name: str | None, language: str,
+                  discount_text: str | None = None) -> str:
     occasion, item_name = clean_text(occasion), clean_text(item_name)
-    if language == "en-IN":
-        deal = f"{discount_percent}% off" if discount_percent else "a special offer"
+    english = language == "en-IN"
+    deal = _discount_phrase(discount_text, discount_percent, english)
+
+    if english:
+        offer = deal or "a special offer"
+        target = f"{offer} on {item_name}" if item_name else offer
         if template == "festival":
-            body = f"{'Happy ' + occasion if occasion else 'Season’s greetings'}! {shop_name} has {deal} for you."
+            body = f"{'Happy ' + occasion if occasion else 'Season’s greetings'}! {shop_name} has {target} for you."
         elif template == "weekend":
-            body = f"This weekend {shop_name} has {deal}."
+            body = f"This weekend {shop_name} has {target}."
+        elif template == "item":
+            body = f"{shop_name} has {target}."
         else:
             body = f"{item_name or 'New stock'} has arrived at {shop_name}."
-            if discount_percent:
-                body += f" Get {discount_percent}% off."
+            if deal:
+                body += f" Get {deal}."
         return f"Hello {customer_name}! {body} Please visit us."
 
-    deal = f"{discount_percent}% discount" if discount_percent else "khaas offer"
+    offer = deal or "khaas offer"
+    target = f"{item_name} par {offer}" if item_name else offer
     if template == "festival":
-        body = f"{occasion or 'Tyohaar'} ki shubhkamnayein! {shop_name} mein {deal} chal raha hai."
+        body = f"{occasion or 'Tyohaar'} ki shubhkamnayein! {shop_name} mein {target} chal raha hai."
     elif template == "weekend":
-        body = f"Is weekend {shop_name} mein {deal} hai."
+        body = f"Is weekend {shop_name} mein {target} hai."
+    elif template == "item":
+        body = f"{shop_name} mein {target} chal raha hai."
     else:
         body = f"{shop_name} mein {item_name or 'naya saman'} aa gaya hai."
-        if discount_percent:
-            body += f" Saath mein {discount_percent}% discount."
+        if deal:
+            body += f" Saath mein {deal}."
     return f"Namaste {customer_name} ji! {body} Zaroor aaiye."
 
 

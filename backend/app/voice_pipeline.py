@@ -42,25 +42,34 @@ INTENTS = (
 # Female / male Sarvam speakers (valid for bulbul:v3)
 TTS_SPEAKERS = {"female": "priya", "male": "shubh"}
 
+# One tap-to-try utterance per feature, grouped for the Home demo drawer.
 DEMO_PRESETS = [
-    {"id": "mixed_correction", "label": "Correction + jama", "language": "hi-IN", "confidence": 0.95,
-     "text": "Ramesh Gupta ko 2 kilo cheeni, nahi, 5 kilo kar do, aur 300 kaat lo"},
-    {"id": "duplicate_name", "label": "Do Ramesh", "language": "hi-IN", "confidence": 0.93,
-     "text": "Ramesh ko aadha kilo toor dal likh do"},
-    {"id": "tamil_sale", "label": "Tamil", "language": "ta-IN", "confidence": 0.9,
-     "text": "கார்த்திக் இரண்டு கிலோ சர்க்கரை"},
-    {"id": "hindi_payment", "label": "Hindi jama", "language": "hi-IN", "confidence": 0.92,
-     "text": "रमेश गुप्ता ने ५०० रुपये जमा किए"},
-    {"id": "new_customer", "label": "Naya customer", "language": "hi-IN", "confidence": 0.9,
-     "text": "Mahesh ko dedh kilo atta likh do"},
-    {"id": "unknown_price", "label": "Rate nahi", "language": "hi-IN", "confidence": 0.9,
-     "text": "Priya Nair ko 1 litre sunflower oil"},
-    {"id": "advance", "label": "Advance", "language": "hi-IN", "confidence": 0.94,
-     "text": "Anjali Verma ne 500 rupaye diye"},
-    {"id": "cash_sale", "label": "Cash sale", "language": "hi-IN", "confidence": 0.94,
-     "text": "Cash mein 2 kilo cheeni biki"},
-    {"id": "noisy", "label": "Noisy clip", "language": "hi-IN", "confidence": 0.41,
-     "text": "r... ko ... kilo ..."},
+    {"id": "simple_udhaar", "category": "Udhaar", "label": "Simple udhaar", "language": "hi-IN",
+     "confidence": 0.94, "text": "Ramesh Gupta ka 20 rupaye udhaar likho"},
+    {"id": "item_udhaar", "category": "Udhaar", "label": "Item udhaar", "language": "hi-IN",
+     "confidence": 0.94, "text": "Karthik ko 2 kilo cheeni udhaar do"},
+    {"id": "correction", "category": "Udhaar", "label": "Beech mein sudhaar", "language": "hi-IN",
+     "confidence": 0.94, "text": "Ramesh Gupta ko 2 kilo cheeni, nahi, 5 kilo kar do"},
+    {"id": "duplicate_name", "category": "Udhaar", "label": "Do Ramesh", "language": "hi-IN",
+     "confidence": 0.94, "text": "Ramesh ko 100 rupaye udhaar"},
+    {"id": "new_customer", "category": "Udhaar", "label": "Naya customer", "language": "hi-IN",
+     "confidence": 0.94, "text": "Suresh ko 2 kilo cheeni udhaar do"},
+    {"id": "cash_sale", "category": "Cash & Jama", "label": "Cash sale", "language": "hi-IN",
+     "confidence": 0.94, "text": "Cash mein 3 litre doodh bika"},
+    {"id": "payment", "category": "Cash & Jama", "label": "Payment (jama)", "language": "hi-IN",
+     "confidence": 0.94, "text": "Ramesh Gupta ne 500 jama kiye"},
+    {"id": "advance", "category": "Cash & Jama", "label": "Advance", "language": "hi-IN",
+     "confidence": 0.94, "text": "Ramesh Gupta ne 5000 jama kiye"},
+    {"id": "stock_add", "category": "Stock", "label": "Stock jodiye", "language": "hi-IN",
+     "confidence": 0.94, "text": "20 kilo cheeni stock mein add karo"},
+    {"id": "low_stock", "category": "Stock", "label": "Kam stock", "language": "hi-IN",
+     "confidence": 0.94, "text": "Kya khatam hone wala hai?"},
+    {"id": "item_offer", "category": "Offers & Reminders", "label": "Item discount", "language": "hi-IN",
+     "confidence": 0.94, "text": "Cheeni par 10% discount offer sabko bhejo"},
+    {"id": "reminder", "category": "Offers & Reminders", "label": "WhatsApp reminder", "language": "hi-IN",
+     "confidence": 0.94, "text": "Ramesh Gupta ko reminder bhejo"},
+    {"id": "summary_query", "category": "Q&A", "label": "Aaj ka hisaab", "language": "hi-IN",
+     "confidence": 0.94, "text": "Aaj ka hisaab kya hai?"},
 ]
 
 # ---------------------------------------------------------------- vocabulary
@@ -110,7 +119,7 @@ _NATIVE = {
     "खत्म": "khatam", "ख़त्म": "khatam", "खतम": "khatam", "होने": "hone", "क्या": "kya",
     "जोड़ो": "jodo", "ऑफर": "offer", "ऑफ़र": "offer", "छूट": "chhoot", "सबको": "sabko",
     "बनाओ": "banao", "दिवाली": "diwali", "दीवाली": "diwali", "होली": "holi", "प्रतिशत": "percent",
-    "सेट": "set", "ऐड": "add", "एड": "add",
+    "सेट": "set", "ऐड": "add", "एड": "add", "पर": "par", "ऑफ": "off", "डिस्काउंट": "discount",
 }
 _LEXICON = {unicodedata.normalize("NFC", k): v for k, v in _NATIVE.items()}
 _STEMS = sorted((k for k in _LEXICON if len(k) >= 3), key=len, reverse=True)
@@ -583,7 +592,8 @@ def parse_utterance(text: str, customers: list[dict], items: list[dict], confide
     intent = _classify(tokens, final, any_numeric)
     customer_ids = _match_customers(tokens, house_hits, tag_hits, customers)
     if not customer_ids and not present & (_UDHAAR | (_PAYMENT_CUES - {"mila"}) | _GIVE):
-        offer = voice_commands.detect_offer(tokens, normalized)
+        mentioned = dict.fromkeys(items_by_id[alias_map[t]]["name"] for t in tokens if t in alias_map)
+        offer = voice_commands.detect_offer(tokens, normalized, list(mentioned))
         if offer:
             return ParseResult("broadcast_offer", confidence, command=offer)
         stock_result = _parse_stock(tokens, final, any_numeric, alias_map, confidence)

@@ -41,6 +41,7 @@ BolPe is a voice-first khata (shop udhaar ledger) for Indian kirana stores. This
 | `voice_commands.py` | Language detection, app voice commands, stock and offer phrases, yes/no replies, spoken phrasing |
 | `stock.py` | Opt-in stock reads and manual changes |
 | `offers.py` | WhatsApp offer messages and links |
+| `neural_tts.py` | Demo-mode Indian neural voices via `edge-tts` |
 | `ledger_service.py` | Drafts, edge statuses, commit, undo, reminders, analytics |
 | `ledger_store.py` | Low-level ledger writes, reversals, balance and rollup updates |
 | `database.py`, `seed.py` | Schema, connection settings, startup migrations, demo data |
@@ -79,6 +80,7 @@ The container runs as the unprivileged `bolpe` user, with all Linux capabilities
 | `LLM_PROVIDER` | `sarvam` (or `openai`) |
 | `LLM_MODEL` | `sarvam-105b` (set an OpenAI model ID if the provider is `openai`) |
 | `OPENAI_API_KEY` | blank |
+| `NEURAL_TTS_ENABLED` | `true` |
 | `DATABASE_PATH` | `./data/bolpe.db` |
 
 ---
@@ -93,11 +95,11 @@ The container runs as the unprivileged `bolpe` user, with all Linux capabilities
 | --- | --- | --- |
 | Understanding a command | Built-in deterministic parser | Same parser first. The LLM is asked to rewrite a command only if the parser returns `unknown` |
 | Speech-to-text | Browser speech recognition, where supported | Audio uploaded to Sarvam STT |
-| Spoken prompts | Browser `SpeechSynthesis`, Indian voices (`en-IN` / `hi-IN`) | Sarvam TTS (`priya` female, `shubh` male), falling back to the browser |
+| Spoken prompts | `edge-tts` Indian neural voices (online, MP3), falling back to the browser voice | Sarvam TTS (`priya` female, `shubh` male), falling back to the browser. `edge-tts` is not used |
 | Business answers | Hinglish template filled from SQL results | LLM phrasing of SQL results, falling back to the template |
 | Money and quantity math | Python | Python |
 
-Voice is "live" (STT and TTS) only when `MOCK_MODE=false` **and** `SARVAM_API_KEY` is set. LLM features need `MOCK_MODE=false` and the key for the chosen `LLM_PROVIDER`. The backend makes no AI calls in demo mode. The browser's own speech recognition may use its vendor's online service.
+Voice is "live" (STT and TTS) only when `MOCK_MODE=false` **and** `SARVAM_API_KEY` is set. LLM features need `MOCK_MODE=false` and the key for the chosen `LLM_PROVIDER`. In demo mode the backend calls no language or speech-recognition AI, but **it does send spoken reply text to Microsoft** for audio (see [section 4.7](#47-upstream-calls-and-logging)). The browser's own speech recognition may use its vendor's online service.
 
 ### Voice processing
 
@@ -107,7 +109,7 @@ Voice is "live" (STT and TTS) only when `MOCK_MODE=false` **and** `SARVAM_API_KE
 - Customer matching by name, house number or tag ("doodh wale").
 - Edge statuses: `retry`, `disambiguate`, `new_customer`, `needs_amount`, plus the overpayment (advance) warning.
 - Voice stock updates and low-stock questions; voice offer preparation.
-- Nine demo utterances from `/api/voice/presets`.
+- Thirteen categorized demo utterances from `/api/voice/presets` (Udhaar, Cash & Jama, Stock, Offers & Reminders, Q&A), run with a tap or loaded into the text box to edit. The simple, itemized and correction examples go straight to confirmation; separate examples show duplicate names and a new customer. A correction spoken without a customer reads back what was understood, asks whose khata it is and saves nothing.
 - Voice reply settings: female or male voice, and reply language Auto, English, Hindi or Tamil.
 - Hands-free yes/no on the confirmation pop-up, with tap buttons as fallback.
 - Voice commands for tabs, voice settings and CSV export. The PIN can never be changed by voice.
@@ -131,7 +133,8 @@ Voice is "live" (STT and TTS) only when `MOCK_MODE=false` **and** `SARVAM_API_KE
 
 ### Offers & festival broadcast
 
-- Templates on the Customers tab: **Festival Offer**, **Weekend Discount**, **New Stock Arrived**, with optional occasion, item and discount.
+- Templates on the Customers tab: **Festival Offer**, **Weekend Discount**, **New Stock Arrived**, or none for a plain item offer.
+- **Item Name** (with shop-item quick picks) and free-text **Discount / Offer** fields, highlighted in the message.
 - One WhatsApp link per active customer with a phone, and a **Send on WhatsApp** button for each. BolPe sends nothing automatically.
 - Voice can prepare an offer.
 
@@ -175,13 +178,15 @@ Seeded on first start, when no shop exists: the fictional *Lakshmi Kirana & Gene
 - The demo PIN `1234` is public. Until it is changed, anyone who can reach the server can use **Fresh Shop Reset** to erase the shop.
 - Fresh Shop Reset keeps the shop name, owner name and PIN. Change them in Settings afterwards.
 - Offer messages have no opt-in or opt-out list. The shopkeeper is responsible for whom they message.
+- In demo mode, `edge-tts` sends each spoken sentence, which can include customer names and balances, to Microsoft. `NEURAL_TTS_ENABLED=false` stops it; the browser's voice is used, which for some browser voices is itself an online vendor service. `/api/voice/speak` is unauthenticated, so anyone who can reach the server can use it to synthesize text.
 - In live LLM mode, an overdue tip can include a customer's name. An LLM rewrite of an unrecognised command sends the command text to the provider.
 
 **Voice**
 
 - With the language on Auto, the microphone listens in `hi-IN`. Choose English or Tamil to change recognition. `/api/voice/process` accepts a `language` field but the parser does not use it.
 - Tamil input is understood, but there is no Tamil reply phrasing: with Tamil replies, most prompts are spoken in English. Business Q&A answers stay in Hinglish in every language.
-- Which browser voices exist depends on the device. Gender is guessed from the voice's name; if no matching voice is installed, the pitch is adjusted instead. With no Indian voice installed, the browser's default is used.
+- `edge-tts` relies on an unofficial online service that may change or become unavailable. A slow response (over 3 seconds) falls back to the browser voice for that sentence. Spoken prompts typically start about 1–2 seconds later than a browser voice would, which also delays hands-free listening. If the browser blocks audio playback, its own voice is used.
+- For the browser fallback, which voices exist depends on the device. Gender is guessed from the voice's name; if no matching voice is installed, the pitch is adjusted instead. With no Indian voice installed, the browser's default is used.
 - Hands-free listening applies to the confirmation pop-up only. Starting a command still needs a tap. A clear yes saves immediately, so a bystander saying "haan" or "ok" while the pop-up is listening would confirm it (undo is available for 10 seconds).
 - The parser is rule-based with a limited vocabulary. Check the confirmation pop-up.
 - Live STT results are assigned a fixed confidence of 0.9, so the low-confidence `retry` and amber highlighting do not trigger from live audio quality.
@@ -307,6 +312,8 @@ A change needs the word "stock", a known item, a quantity, and exactly one of an
 2. By voice, `/api/voice/process` returns the offer details (`broadcast_offer`) and the app opens the Customers tab. It writes nothing.
 3. `POST /api/customers/offer-links` returns one `https://wa.me/<digits>?text=...` link per active customer with a phone, plus the number skipped. Messages include the customer's name and shop name, never their balance.
 4. The shopkeeper opens and sends each message in WhatsApp.
+
+**Item offers.** The request takes `item_name` and `discount_text` (up to 40 characters each; `discount_text` wins over `discount_percent`). `10%` becomes "10% discount" (or "10% off" in English); other text is used as written, and a bare number is rejected. The `item` template has no festival or weekend wording and needs an item or a discount. By voice, shop items are matched by their aliases (several are joined with "aur"), an unknown word before "par" is taken as the item, and percentages or "N rupaye off" become `10%` or `₹5 off`. Saved shelf prices are never added.
 
 A discount or product name appears only if the shopkeeper supplied it. Discounts outside 1–90% are rejected by the API and left out of a spoken offer, so check the preview. Messages are Hinglish or English.
 
@@ -450,8 +457,11 @@ Ledger rows and the balance stay. The customer disappears from lists, search and
 | Speech-to-text | `POST https://api.sarvam.ai/speech-to-text` | Multipart `file`, `model`, `language_code` |
 | Chat | `POST https://api.sarvam.ai/v1/chat/completions` | JSON mode, `temperature: 0`, `reasoning_effort: null` |
 | Text-to-speech | `POST https://api.sarvam.ai/text-to-speech` | `text`, `language_code`, `model`, `speaker` (`priya` or `shubh`) |
+| Demo text-to-speech | Microsoft's online service, via `edge-tts` | Text and a neural voice name |
 
-Sarvam calls use the `api-subscription-key` header. With `LLM_PROVIDER=openai`, chat goes to OpenAI with a Bearer token and without `reasoning_effort`. Each call has a 2.5-second deadline; timeouts and errors fall back to browser speech, text input or the template.
+Sarvam calls use the `api-subscription-key` header. With `LLM_PROVIDER=openai`, chat goes to OpenAI with a Bearer token and without `reasoning_effort`. Each Sarvam or LLM call has a 2.5-second deadline; timeouts and errors fall back to browser speech, text input or the template.
+
+**Demo voices.** When live voice is off, `/api/voice/speak` uses `en-IN-NeerjaNeural` / `PrabhatNeural`, `hi-IN-SwaraNeural` / `MadhurNeural` or `ta-IN-PallaviNeural` / `ValluvarNeural` (female / male) and returns base64 MP3 in the same shape as Sarvam. It has a hard 3-second limit and returns `{"fallback": "browser"}` on any failure; after two failures in a row it returns that at once for 30 seconds. Logs record only the failure type. A Sarvam failure in live mode goes straight to the browser voice. With `NEURAL_TTS_ENABLED=false`, `edge-tts` is never called and the response is the browser fallback; any value other than `true`, `1`, `yes` or `on` counts as false. The switch is read at startup and does not affect Sarvam or LLM calls. The UI reuses one audio element, stops any clip and browser speech before the next, and silences itself before opening the mic.
 
 The voice pipeline's failure logs record the operation and HTTP status or error type, not keys, transcripts or response bodies. uvicorn's access log records request URLs, which includes customer search text (`?q=`).
 
@@ -473,7 +483,7 @@ The voice pipeline's failure logs record the operation and HTTP status or error 
 | POST | `/api/voice/process` | | Interpret text; may create a draft |
 | POST | `/api/voice/process-audio` | | Check audio, transcribe (live), interpret |
 | POST | `/api/voice/resolve` | | Supply a customer, new-customer details or amounts; refresh a preview; resolve a reminder choice |
-| POST | `/api/voice/speak` | | Live TTS audio, or a browser-fallback signal |
+| POST | `/api/voice/speak` | | Sarvam (live) or `edge-tts` (demo) audio, or a browser-fallback signal |
 | POST | `/api/voice/confirm-reply` | | Classify a spoken yes/no; writes nothing |
 | GET | `/api/ledger` | | Recent entries (`customer_id`, `limit`) |
 | POST | `/api/ledger/cash-draft` | | Preview a manual cash sale |
@@ -508,7 +518,7 @@ npm --prefix frontend run build   # otherwise the static-file tests are skipped
 pytest -q
 ```
 
-The suite has **239 tests** (counting parameterized cases) in `tests/test_bolpe.py`. Database tests use a fresh temporary SQLite file, and a guard blocks real HTTP calls. Tests lower the bcrypt cost for speed.
+The suite has **320 tests** (counting parameterized cases) in `tests/test_bolpe.py`. Database tests use a fresh temporary SQLite file, guards block real `httpx` and `aiohttp` calls, and the neural voice is simulated. Tests lower the bcrypt cost for speed.
 
 | Area | Tests | What is verified |
 | --- | :---: | --- |
@@ -539,6 +549,9 @@ The suite has **239 tests** (counting parameterized cases) in `tests/test_bolpe.
 | Offer broadcast | 19 | Recipients, encoding, no invented details or balances, validation, test-number flag, voice parameters |
 | Fresh Shop Reset | 5 | PIN and lockout, full wipe with no re-seed, empty shop usable, not reachable by voice |
 | Shop profile | 9 | PIN required; new names used after reset and restart in settings, reminders and offers; line breaks flattened; blank, long, partial and extra fields rejected |
+| Neural demo voices | 30 | All six voice mappings; fallback on errors, empty audio and the time limit; cooldown; no text in logs; live mode never uses it; `NEURAL_TTS_ENABLED` off switch, its parsing and shipped defaults; pinned package |
+| Demo presets | 19 | Exact order and categories; each preset's result; direct udhaar and corrected sales commit for the right customer; a correction without a customer saves nothing; advance amount |
+| Item discount offers | 23 | Voice item and discount extraction; messages for every template; validation; single-customer speech is not broadcast |
 
 Several live-mode tests also check that a fake API key, and where relevant the spoken or generated text, do not appear in captured logs.
 

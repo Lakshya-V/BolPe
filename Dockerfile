@@ -22,6 +22,9 @@ RUN groupadd --system --gid 10001 bolpe \
 
 COPY backend/requirements.txt ./requirements.txt
 RUN pip install -r requirements.txt
+# Fail the build early if the demo neural-voice package is broken. At runtime it needs outbound
+# HTTPS/WebSocket access to Microsoft's speech service; without it the browser voice is used.
+RUN python -c "import edge_tts"
 
 # App code stays root-owned (read-only to bolpe); only the data directory is writable.
 COPY backend/app ./app

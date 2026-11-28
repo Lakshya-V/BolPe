@@ -176,8 +176,19 @@ input:focus, select:focus { border-color: var(--green); outline: none; box-shado
 .chip-btn:hover:not(:disabled) { border-color: var(--green); }
 .text-entry { display: flex; gap: 6px; align-items: center; margin-bottom: 10px; }
 .text-entry .send { background: var(--green); color: var(--cream); width: 46px; height: 46px; flex: none; }
-.preset-select { display: flex; flex-direction: column; gap: 4px; font-size: 0.78rem; color: var(--muted); margin-bottom: 18px; }
-.preset-select select { font-size: 0.85rem; color: var(--ink); }
+.preset-drawer { padding: 10px 12px; margin-bottom: 18px; }
+.preset-drawer summary { cursor: pointer; font-weight: 600; min-height: 28px; }
+.preset-drawer summary small { color: var(--muted); font-weight: 400; margin-left: 6px; }
+.preset-drawer h3 { margin: 12px 0 4px; font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--green); }
+.preset-drawer ul { list-style: none; margin: 0; padding: 0; }
+.preset-drawer li { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--border); }
+.preset-run { flex: 1; min-width: 0; min-height: 44px; display: flex; flex-direction: column; text-align: left; border: 0; background: none; padding: 6px 0; cursor: pointer; font-size: 0.85rem; }
+.preset-run small { color: var(--muted); font-size: 0.7rem; }
+.preset-run:disabled { opacity: 0.5; cursor: not-allowed; }
+.preset-edit { flex: none; }
+.item-picks { display: flex; flex-wrap: wrap; gap: 6px; }
+.item-picks button { min-height: 32px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--paper); font-size: 0.76rem; cursor: pointer; }
+.item-picks button.on { background: var(--green); border-color: var(--green); color: var(--cream); }
 
 .undo-banner {
   position: relative; overflow: hidden; display: flex; align-items: center; justify-content: space-between; gap: 10px;

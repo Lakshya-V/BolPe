@@ -1732,3 +1732,349 @@ def test_profile_validation(client, body):
     original = profile(client)
     assert client.put("/api/settings/profile", json=body, headers=PIN).status_code == 422
     assert profile(client) == original
+
+
+# ---------------------------------------------------------------- neural demo voices, presets, item offers
+
+import asyncio
+import base64
+
+VOICE_TABLE = [
+    ("en-IN", "female", "en-IN-NeerjaNeural"), ("en-IN", "male", "en-IN-PrabhatNeural"),
+    ("hi-IN", "female", "hi-IN-SwaraNeural"), ("hi-IN", "male", "hi-IN-MadhurNeural"),
+    ("ta-IN", "female", "ta-IN-PallaviNeural"), ("ta-IN", "male", "ta-IN-ValluvarNeural"),
+]
+FAKE_MP3 = b"\xff\xf3\x64\xc4fake-mp3"
+BROWSER_FALLBACK = {"fallback": "browser", "audio_base64": None, "content_type": None}
+
+
+@pytest.fixture
+def neural(monkeypatch):
+    """A working fake edge-tts that records what it was asked to say."""
+    from app import neural_tts
+
+    calls = []
+
+    async def fake(text, voice):
+        calls.append((text, voice))
+        return FAKE_MP3
+
+    monkeypatch.setattr(neural_tts, "_fetch_mp3", fake)
+    return calls
+
+
+def speak_request(client, **body):
+    response = client.post("/api/voice/speak", json={"text": "Namaste", **body})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize("language,gender,voice", VOICE_TABLE)
+def test_mock_mode_uses_the_mapped_indian_neural_voice(client, neural, language, gender, voice):
+    result = speak_request(client, language=language, voice_gender=gender)
+    assert result == {"fallback": None, "audio_base64": base64.b64encode(FAKE_MP3).decode(),
+                      "content_type": "audio/mpeg"}
+    assert neural == [("Namaste", voice)]
+
+
+def test_neural_voice_defaults_to_the_saved_gender(client, neural):
+    client.patch("/api/settings/voice", json={"voice_gender": "male"})
+    speak_request(client, language="hi-IN")
+    assert neural[-1][1] == "hi-IN-MadhurNeural"
+
+
+def test_blank_sarvam_key_uses_neural_voice_even_when_mock_is_off(client, neural, monkeypatch):
+    from app import config
+
+    monkeypatch.setattr(config, "MOCK_MODE", False)
+    assert speak_request(client)["content_type"] == "audio/mpeg"
+    assert len(neural) == 1
+
+
+def test_live_mode_never_calls_edge_tts_even_when_sarvam_fails(client, live, neural):
+    live["handler"] = lambda request: httpx.Response(503)
+    assert speak_request(client) == BROWSER_FALLBACK
+    assert neural == []
+
+
+@pytest.mark.parametrize("failure", ["offline", "library_error", "empty_audio"])
+def test_neural_failure_falls_back_to_the_browser(client, monkeypatch, caplog, failure):
+    from app import neural_tts
+
+    secret_text = "Ramesh Gupta ka 1315 rupaye baaki hai"
+
+    async def broken(text, _voice):
+        if failure == "offline":
+            raise OSError(f"no route while sending {text}")
+        if failure == "library_error":
+            raise RuntimeError(f"service rejected {text}")
+        return b""
+
+    monkeypatch.setattr(neural_tts, "_fetch_mp3", broken)
+    caplog.set_level(logging.DEBUG)
+    assert speak_request(client, text=secret_text) == BROWSER_FALLBACK
+    assert "neural voice" in caplog.text
+    assert secret_text not in caplog.text  # even when the library error quotes it
+
+
+def test_neural_timeout_is_capped(client, monkeypatch):
+    from app import limits, neural_tts
+
+    assert limits.NEURAL_TTS_TIMEOUT_SECONDS == 3.0
+    monkeypatch.setattr(limits, "NEURAL_TTS_TIMEOUT_SECONDS", 0.2)
+
+    async def slow(_text, _voice):
+        await asyncio.sleep(2)
+        return FAKE_MP3
+
+    monkeypatch.setattr(neural_tts, "_fetch_mp3", slow)
+    started = time.perf_counter()
+    assert speak_request(client) == BROWSER_FALLBACK
+    assert time.perf_counter() - started < 1.0
+
+
+def test_timeout_also_covers_a_blocking_network_call(client, monkeypatch):
+    """asyncio's timeout cannot interrupt blocking code such as a hanging DNS lookup."""
+    from app import limits, neural_tts
+
+    monkeypatch.setattr(limits, "NEURAL_TTS_TIMEOUT_SECONDS", 0.2)
+
+    async def blocking(_text, _voice):
+        time.sleep(1.0)
+        return FAKE_MP3
+
+    monkeypatch.setattr(neural_tts, "_fetch_mp3", blocking)
+    started = time.perf_counter()
+    assert speak_request(client) == BROWSER_FALLBACK
+    assert time.perf_counter() - started < 0.8
+
+
+def scripted_voice(monkeypatch, outcomes):
+    from app import neural_tts
+
+    attempts = []
+
+    async def scripted(_text, _voice):
+        attempts.append(1)
+        if not outcomes.pop(0):
+            raise OSError("offline")
+        return FAKE_MP3
+
+    monkeypatch.setattr(neural_tts, "_fetch_mp3", scripted)
+    return attempts
+
+
+def test_one_slow_or_failed_prompt_does_not_disable_the_next(client, monkeypatch):
+    attempts = scripted_voice(monkeypatch, [False, True, False, True])
+    results = [speak_request(client)["fallback"] for _ in range(4)]
+    assert results == ["browser", None, "browser", None]  # failures are not consecutive
+    assert len(attempts) == 4
+
+
+def test_after_two_failures_the_browser_voice_is_used_at_once_then_neural_retries(client, monkeypatch):
+    from app import neural_tts
+
+    attempts = scripted_voice(monkeypatch, [False, False, True])
+    assert speak_request(client) == BROWSER_FALLBACK
+    assert speak_request(client) == BROWSER_FALLBACK
+    assert speak_request(client) == BROWSER_FALLBACK  # cooling down: no further wait
+    assert len(attempts) == 2
+    real_clock = neural_tts.time.monotonic
+    monkeypatch.setattr(neural_tts.time, "monotonic", lambda: real_clock() + 31)
+    assert speak_request(client)["content_type"] == "audio/mpeg"
+
+
+def test_only_speech_uses_the_neural_service(client, neural):
+    result = process(client, "Karthik ko 1 kilo atta likh do")
+    commit_key(client, result["idempotency_key"])
+    assert neural == []
+
+
+def test_disabled_neural_tts_sends_nothing_and_uses_the_browser(client, neural, monkeypatch):
+    from app import config, neural_tts
+
+    monkeypatch.setattr(config, "NEURAL_TTS_ENABLED", False)
+    for language, gender, _voice in VOICE_TABLE:
+        assert speak_request(client, text="Ramesh Gupta ka baaki", language=language,
+                             voice_gender=gender) == BROWSER_FALLBACK
+    assert neural == []
+    assert neural_tts.synthesize("Namaste", "hi-IN", "female") is None  # enforced below the route too
+    assert neural == []
+
+
+def test_disabling_neural_tts_does_not_affect_live_sarvam(client, live, monkeypatch):
+    from app import config
+
+    monkeypatch.setattr(config, "NEURAL_TTS_ENABLED", False)
+    live["handler"] = lambda request: httpx.Response(200, json={"audios": ["UklGRg=="]})
+    assert speak_request(client)["audio_base64"] == "UklGRg=="
+
+
+@pytest.mark.parametrize("value,expected", [
+    (None, True), ("true", True), ("TRUE", True), ("1", True),
+    ("false", False), ("0", False), ("off", False), ("", False), ("flase", False),
+])
+def test_neural_tts_setting_is_read_from_the_environment(value, expected):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    env = {k: v for k, v in os.environ.items() if k != "NEURAL_TTS_ENABLED"}
+    if value is not None:
+        env["NEURAL_TTS_ENABLED"] = value
+    # A fresh interpreter, ignoring any local .env, so only `value` is in play.
+    code = ("import dotenv; dotenv.load_dotenv = lambda *a, **k: False; "
+            "from app import config; print(config.NEURAL_TTS_ENABLED)")
+    backend = Path(__file__).resolve().parents[1] / "backend"
+    output = subprocess.run([sys.executable, "-c", code], cwd=backend, env=env, capture_output=True,
+                            text=True, check=True).stdout.strip()
+    assert output == str(expected)
+
+
+def test_neural_tts_defaults_are_shipped_in_env_example_and_compose():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    assert re.search(r"^NEURAL_TTS_ENABLED=true$", (root / ".env.example").read_text(encoding="utf-8"), re.M)
+    assert "NEURAL_TTS_ENABLED: ${NEURAL_TTS_ENABLED:-true}" in (
+        root / "docker-compose.yml").read_text(encoding="utf-8")
+
+
+def test_edge_tts_is_pinned_and_importable():
+    from pathlib import Path
+
+    import edge_tts
+
+    requirements = (Path(__file__).resolve().parents[1] / "backend" / "requirements.txt").read_text()
+    assert f"edge-tts=={edge_tts.__version__}" in requirements
+
+
+# ---- the 12 demo presets
+
+EXPECTED_PRESETS = [
+    ("Udhaar", "Ramesh Gupta ka 20 rupaye udhaar likho", "credit_sale", "ready"),
+    ("Udhaar", "Karthik ko 2 kilo cheeni udhaar do", "credit_sale", "ready"),
+    ("Udhaar", "Ramesh Gupta ko 2 kilo cheeni, nahi, 5 kilo kar do", "credit_sale", "ready"),
+    ("Udhaar", "Ramesh ko 100 rupaye udhaar", "credit_sale", "disambiguate"),
+    ("Udhaar", "Suresh ko 2 kilo cheeni udhaar do", "credit_sale", "new_customer"),
+    ("Cash & Jama", "Cash mein 3 litre doodh bika", "cash_sale", "ready"),
+    ("Cash & Jama", "Ramesh Gupta ne 500 jama kiye", "payment_received", "ready"),
+    ("Cash & Jama", "Ramesh Gupta ne 5000 jama kiye", "payment_received", "ready"),
+    ("Stock", "20 kilo cheeni stock mein add karo", "stock_add", "answer"),
+    ("Stock", "Kya khatam hone wala hai?", "low_stock_query", "answer"),
+    ("Offers & Reminders", "Cheeni par 10% discount offer sabko bhejo", "broadcast_offer", "action"),
+    ("Offers & Reminders", "Ramesh Gupta ko reminder bhejo", "send_reminder", "answer"),
+    ("Q&A", "Aaj ka hisaab kya hai?", "summary_query", "answer"),
+]
+
+
+def test_thirteen_categorised_presets_in_order(client):
+    presets = client.get("/api/voice/presets").json()
+    assert [(p["category"], p["text"]) for p in presets] == [(c, t) for c, t, _, _ in EXPECTED_PRESETS]
+    assert len({p["id"] for p in presets}) == 13
+    assert all(p["label"] and p["confidence"] >= 0.65 for p in presets)
+
+
+@pytest.mark.parametrize("category,text,intent,status", EXPECTED_PRESETS)
+def test_each_preset_reaches_its_feature(client, category, text, intent, status):
+    result = process(client, text, confidence=0.94)
+    assert (result["intent"], result["status"]) == (intent, status), result
+
+
+@pytest.mark.parametrize("preset_id,customer,amount", [
+    ("simple_udhaar", "Ramesh Gupta", 2_000),
+    ("item_udhaar", "Karthik Raman", 9_000),
+    ("correction", "Ramesh Gupta", 22_500),
+])
+def test_direct_udhaar_presets_commit_for_the_right_customer(client, db, preset_id, customer, amount):
+    preset = next(p for p in client.get("/api/voice/presets").json() if p["id"] == preset_id)
+    before = customer_by_name(client, customer)["balance_paise"]
+    saved = commit_utterance(client, preset["text"])
+    assert saved["customer"]["name"] == customer
+    assert [e["amount_paise"] for e in saved["entries"]] == [amount]  # one line: 2 kg was replaced, not added
+    assert saved["balance_paise"] == before + amount
+    if preset_id == "correction":
+        assert saved["entries"][0]["quantity_milli"] == 5_000
+    assert_ledger_consistent(db)
+
+
+def test_correction_without_a_customer_shows_what_was_understood_and_saves_nothing(client, db):
+    before = ledger_count(db)
+    result = process(client, "2 kilo cheeni, nahi, 5 kilo kar do")
+    assert result["prompt"].startswith("5 kg Cheeni ₹225 udhaar samajh gaya. Kis customer ka khata hai?")
+    assert result["lines"][0]["quantity_milli"] == 5_000
+    assert commit_key(client, result["idempotency_key"]).status_code == 409
+    assert ledger_count(db) == before
+
+
+def test_advance_preset_warns_with_the_exact_amount(client):
+    result = process(client, "Ramesh Gupta ne 5000 jama kiye")
+    assert result["advance_warning"] == "Advance balance ₹3,685 banega — Confirm karein?"
+
+
+# ---- item-specific discount offers
+
+@pytest.mark.parametrize("utterance,template,item_name,discount_text,message_bit", [
+    ("Cheeni par 10% discount offer sabko bhejo", "item", "Cheeni", "10%", "Cheeni par 10% discount chal raha hai"),
+    ("Atta par 5 rupaye off offer banao", "item", "Atta", "₹5 off", "Atta par ₹5 off chal raha hai"),
+    ("आटा पर 5 रुपये छूट ऑफर सबको भेजो", "item", "Atta", "₹5 off", "Atta par ₹5 off"),
+    ("Ghee par 15 percent off offer sabko bhejo", "item", "Ghee", "15%", "Ghee par 15% discount"),
+    ("Diwali mein toor dal par 10% offer sabko bhejo", "festival", "Toor Dal", "10%",
+     "Diwali ki shubhkamnayein! Lakshmi Kirana & General Store mein Toor Dal par 10% discount"),
+    ("Weekend par rice par 20 rupaye off offer sabko bhejo", "weekend", "Rice", "₹20 off", "Rice par ₹20 off hai"),
+    ("cheeni aur atta par 5% discount offer sabko bhejo", "item", "Cheeni aur Atta", "5%",
+     "Cheeni aur Atta par 5% discount"),
+])
+def test_voice_item_offers_highlight_item_and_discount(client, utterance, template, item_name, discount_text,
+                                                       message_bit):
+    result = process(client, utterance)
+    assert result["intent"] == "broadcast_offer", result
+    offer = result["offer"]
+    assert (offer["template"], offer["item_name"], offer["discount_text"]) == (template, item_name, discount_text)
+    message = offer_links_for(client, **offer)["recipients"][0]["message"]
+    assert message_bit in message
+    if template == "item":
+        assert "shubhkamnayein" not in message and "Tyohaar" not in message  # no invented festival
+
+
+@pytest.mark.parametrize("body,expected", [
+    ({"template": "item", "item_name": "Cheeni", "discount_text": "10%"}, "Cheeni par 10% discount chal raha hai"),
+    ({"template": "item", "item_name": "Atta", "discount_text": "₹5 off"}, "Atta par ₹5 off"),
+    ({"template": "item", "item_name": "Atta"}, "Atta par khaas offer"),
+    ({"template": "item", "discount_text": "Buy 2 get 1 free"}, "mein Buy 2 get 1 free chal raha hai"),
+    ({"template": "festival", "occasion": "Holi", "item_name": "Milk", "discount_text": "5% off"},
+     "Milk par 5% discount"),
+    ({"template": "weekend", "item_name": "Rice", "discount_text": "₹10 off"}, "Is weekend"),
+    ({"template": "new_stock", "item_name": "Basmati Chawal", "discount_text": "10%"},
+     "Basmati Chawal aa gaya hai. Saath mein 10% discount."),
+    ({"template": "item", "item_name": "Cheeni", "discount_text": "10%", "language": "en-IN"},
+     "has 10% off on Cheeni."),
+    ({"template": "item", "item_name": "Cheeni", "discount_text": "12%", "discount_percent": 30},
+     "12% discount"),
+])
+def test_offer_links_with_item_and_discount_text(client, body, expected):
+    result = offer_links_for(client, **body)
+    first = result["recipients"][0]
+    assert expected in first["message"]
+    assert unquote(first["wa_link"].split("?text=")[1]) == first["message"]
+    assert "30%" not in first["message"]
+    assert "₹45" not in first["message"]  # shelf prices are never added
+
+
+@pytest.mark.parametrize("body", [
+    {"template": "item"}, {"template": "item", "item_name": "   "},
+    {"template": "item", "item_name": "Atta", "discount_text": "5"},
+    {"template": "festival", "discount_text": "7.5"},
+    {"template": "item", "discount_text": "x" * 41},
+])
+def test_offer_discount_validation(client, body):
+    assert client.post("/api/customers/offer-links", json=body).status_code == 422
+
+
+@pytest.mark.parametrize("utterance", [
+    "Ramesh Gupta ko cheeni par 5 rupaye off offer bhejo", "Ramesh Gupta ko 10 rupaye discount",
+])
+def test_single_customer_discount_speech_is_not_a_broadcast(client, db, utterance):
+    customers, items = catalogs(db)
+    assert voice_pipeline.parse_utterance(utterance, customers, items).intent != "broadcast_offer"

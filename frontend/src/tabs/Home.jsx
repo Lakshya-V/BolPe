@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errorText } from "../api.js";
 import CashSaleSheet from "../components/CashSaleSheet.jsx";
+import PresetDrawer from "../components/PresetDrawer.jsx";
 import Icon from "../components/Icon.jsx";
 import UndoBanner from "../components/UndoBanner.jsx";
 import VoiceFlow from "../components/VoiceFlow.jsx";
@@ -8,9 +9,10 @@ import { exportCsv } from "../exportCsv.js";
 import { rupees, timeAgo } from "../format.js";
 import {
   MAX_SECONDS, chime, listenOnce, recognitionLanguage, recognitionSupported, recordAudio, recordingSupported, speak,
+  stopSpeaking,
 } from "../voice.js";
 
-const CHIP_IDS = ["mixed_correction", "duplicate_name", "hindi_payment"];
+const CHIP_IDS = ["cash_sale", "duplicate_name", "payment"];
 const POPUP_STATUSES = new Set(["ready", "disambiguate", "new_customer", "needs_amount", "answer"]);
 
 export default function Home({
@@ -114,6 +116,7 @@ export default function Home({
       inputRef.current?.focus();
       return;
     }
+    stopSpeaking(); // the mic must not hear the app's own voice
     chime("start");
     setPhase("listening");
     try {
@@ -193,6 +196,11 @@ export default function Home({
 
   const chips = CHIP_IDS.map((id) => presets.find((p) => p.id === id)).filter(Boolean);
   const runPreset = (preset) => submitText(preset.text, preset.confidence);
+  function editPreset(preset) {
+    setText(preset.text);
+    inputRef.current?.focus();
+    inputRef.current?.scrollIntoView({ block: "center" });
+  }
 
   return (
     <div className="home">
@@ -254,18 +262,7 @@ export default function Home({
         </button>
       </form>
 
-      {presets.length > 0 && (
-        <label className="preset-select">
-          <span>Quick demo</span>
-          <select value="" disabled={phase !== "idle"}
-            onChange={(e) => { const p = presets.find((x) => x.id === e.target.value); if (p) runPreset(p); }}>
-            <option value="">Demo utterance chuniye…</option>
-            {presets.map((p) => (
-              <option key={p.id} value={p.id}>{p.label}: {p.text}</option>
-            ))}
-          </select>
-        </label>
-      )}
+      <PresetDrawer presets={presets} disabled={phase !== "idle"} onRun={runPreset} onEdit={editPreset} />
 
       <section className="recent">
         <h2>Haal ki entries</h2>

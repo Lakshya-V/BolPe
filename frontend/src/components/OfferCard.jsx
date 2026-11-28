@@ -8,15 +8,17 @@ const TEMPLATES = [
   { id: "weekend", label: "Weekend Discount" },
   { id: "new_stock", label: "New Stock Arrived" },
 ];
+const BARE_NUMBER = /^\d+(\.\d+)?$/;
 const EMPTY = { occasion: "", discount: "", item: "" };
 
 /** WhatsApp broadcast: builds one link per customer; the shopkeeper sends each by hand. */
-export default function OfferCard({ language, notify, request, onRequestHandled }) {
+export default function OfferCard({ language, notify, request, onRequestHandled, refreshKey }) {
   const [template, setTemplate] = useState(null);
   const [fields, setFields] = useState(EMPTY);
   const [offerLanguage, setOfferLanguage] = useState(null);
   const [result, setResult] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [shopItems, setShopItems] = useState([]);
   const [opened, setOpened] = useState(() => new Set());
   const card = useRef(null);
   const handled = useRef(null);
@@ -28,17 +30,20 @@ export default function OfferCard({ language, notify, request, onRequestHandled 
     setOpened(new Set());
   };
 
+  useEffect(() => {
+    api("/api/items").then(setShopItems).catch(() => {});
+  }, [refreshKey]);
+
+  /** `kind` null means a plain item offer, with no festival or weekend wording. */
   async function build(kind, values, lang) {
-    const body = { template: kind, language: lang };
-    if (values.discount !== "") {
-      const percent = Number(values.discount);
-      if (!Number.isInteger(percent) || percent < 1 || percent > 90) {
-        return notify("Discount 1 se 90 ke beech daaliye", "warn");
-      }
-      body.discount_percent = percent;
+    const body = { template: kind ?? "item", language: lang };
+    const discount = values.discount.trim();
+    if (BARE_NUMBER.test(discount)) {
+      return notify("Likhiye kya matlab hai, jaise 10% ya ₹5 off", "warn");
     }
+    if (discount) body.discount_text = discount;
+    if (values.item.trim()) body.item_name = values.item.trim();
     if (kind === "festival" && values.occasion.trim()) body.occasion = values.occasion.trim();
-    if (kind === "new_stock" && values.item.trim()) body.item_name = values.item.trim();
     clearResult();
     const mine = latest.current;
     setBusy(true);
@@ -59,23 +64,26 @@ export default function OfferCard({ language, notify, request, onRequestHandled 
     handled.current = request.id;
     const values = {
       occasion: request.occasion ?? "",
-      discount: request.discount_percent ? String(request.discount_percent) : "",
+      discount: request.discount_text ?? "",
       item: request.item_name ?? "",
     };
-    setTemplate(request.template);
+    const kind = request.template === "item" ? null : request.template;
+    setTemplate(kind);
     setFields(values);
     setOfferLanguage(request.language);
-    build(request.template, values, request.language);
+    build(kind, values, request.language);
     card.current?.scrollIntoView({ block: "start" });
     onRequestHandled();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request]);
 
   const lang = offerLanguage ?? language;
-  const update = (field) => (event) => {
-    setFields((f) => ({ ...f, [field]: event.target.value }));
+  const setField = (field, value) => {
+    setFields((f) => ({ ...f, [field]: value }));
     clearResult();
   };
+  const update = (field) => (event) => setField(field, event.target.value);
+  const ready = Boolean(template || fields.item.trim() || fields.discount.trim());
 
   return (
     <section ref={card} className="card offer-card">
@@ -83,31 +91,38 @@ export default function OfferCard({ language, notify, request, onRequestHandled 
       <div className="offer-templates">
         {TEMPLATES.map((t) => (
           <button key={t.id} type="button" aria-pressed={template === t.id} className={template === t.id ? "on" : ""}
-            onClick={() => { setTemplate(t.id); setOfferLanguage(null); clearResult(); }}>
+            onClick={() => { setTemplate(template === t.id ? null : t.id); setOfferLanguage(null); clearResult(); }}>
             {t.label}
           </button>
         ))}
       </div>
 
-      {template && (
-        <form className="offer-form" onSubmit={(e) => { e.preventDefault(); build(template, fields, lang); }}>
-          {template === "festival" && (
-            <input value={fields.occasion} maxLength={40} onChange={update("occasion")}
-              placeholder="Tyohaar (jaise Diwali)" aria-label="Tyohaar" />
-          )}
-          {template === "new_stock" && (
-            <input value={fields.item} maxLength={40} onChange={update("item")}
-              placeholder="Naya saman (jaise Basmati Chawal)" aria-label="Naya saman" />
-          )}
-          <div className="input-row">
-            <input value={fields.discount} inputMode="numeric" maxLength={2} onChange={update("discount")}
-              placeholder="Discount % (optional)" aria-label="Discount percent" />
-            <button type="submit" className="btn primary" disabled={busy}>
-              {busy ? "…" : "Links banayein"}
-            </button>
+      <form className="offer-form" onSubmit={(e) => { e.preventDefault(); if (ready) build(template, fields, lang); }}>
+        {template === "festival" && (
+          <input value={fields.occasion} maxLength={40} onChange={update("occasion")}
+            placeholder="Tyohaar (jaise Diwali)" aria-label="Tyohaar" />
+        )}
+        <input value={fields.item} maxLength={40} onChange={update("item")}
+          placeholder="Item Name (optional)" aria-label="Item Name" />
+        {shopItems.length > 0 && (
+          <div className="item-picks" role="group" aria-label="Dukaan ke item">
+            {shopItems.map((i) => (
+              <button key={i.id} type="button" className={fields.item === i.name ? "on" : ""}
+                aria-pressed={fields.item === i.name}
+                onClick={() => setField("item", fields.item === i.name ? "" : i.name)}>
+                {i.name}
+              </button>
+            ))}
           </div>
-        </form>
-      )}
+        )}
+        <div className="input-row">
+          <input value={fields.discount} maxLength={40} onChange={update("discount")}
+            placeholder="Discount / Offer: 10% ya ₹5 off" aria-label="Discount or offer" />
+          <button type="submit" className="btn primary" disabled={busy || !ready}>
+            {busy ? "…" : "Links banayein"}
+          </button>
+        </div>
+      </form>
 
       {result && (
         <>

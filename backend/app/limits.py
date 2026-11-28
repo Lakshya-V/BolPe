@@ -8,6 +8,10 @@ MAX_RECORDING_SECONDS = 15
 MAX_AUDIO_BYTES = 2 * 1024 * 1024
 RETRY_CONFIDENCE = 0.65
 DEMO_BADGE = "Demo Voice Mode (No API Key Required)"
+NEURAL_TTS_TIMEOUT_SECONDS = 3.0  # edge-tts demo voices
+NEURAL_TTS_COOLDOWN_SECONDS = 30  # after repeated failures, use the browser voice at once for this long
+# One slow long sentence must not switch the next prompts to the browser voice.
+NEURAL_TTS_FAILURES_BEFORE_COOLDOWN = 2
 
 # Ledger
 UNDO_WINDOW_SECONDS = 10

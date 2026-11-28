@@ -99,30 +99,57 @@ _NEW_ITEM = re.compile(
     r"\b(?:naya|nayi|naye|new)\b\s+(.{1,60}?)\s+(?:aaya|aayi|aaye|aa\s+gaya|aa\s+gayi|aa\s+gaye|arrived|offer)\b")
 
 
-def detect_offer(tokens: list[str], normalized: str) -> dict | None:
+# "5 rupaye off", "rs 5 discount", "5 rupees ki chhoot"
+_RUPEES_OFF = re.compile(
+    r"(?<![\d.])(\d{1,5}(?:\.\d{1,2})?)\s*(?:rupaye|rupay|rupees|rupee|rs|₹)\s*(?:ka\s+|ki\s+)?"
+    r"(?:off|discount|chhoot|chhut|kam)\b|(?:₹|\brs)\s*(\d{1,5}(?:\.\d{1,2})?)\s*(?:off|discount|chhoot|chhut)\b")
+# An item BolPe doesn't stock: "ghee par 10% off"
+_BEFORE_PAR = re.compile(r"([^\s\d,]{2,30})\s+par\b")
+_NOT_ITEMS = {"is", "iss", "whatsapp", "phone", "sab", "sabko", "dukaan", "shop", "rupaye", "rupees", "percent",
+              "weekend", "stock", "saman", "samaan", "maal", "item", "sale", "bill"}
+
+
+def detect_offer(tokens: list[str], normalized: str, shop_items: list[str]) -> dict | None:
     """Offer parameters for broadcast speech such as 'Diwali 10% discount offer sabko bhejo'."""
     present = set(tokens)
     if not (present & _OFFER_WORDS and present & _BROADCAST_VERBS):
         return None
-    if present & _NEW_WORDS and present & _ARRIVAL_WORDS:
-        template = "new_stock"
-    elif "weekend" in present:
-        template = "weekend"
-    else:
-        template = "festival"
     percent = _PERCENT.search(normalized)
     discount = int(percent.group(1)) if percent and 1 <= int(percent.group(1)) <= 90 else None
     occasion = next((_FESTIVALS[t] for t in tokens if t in _FESTIVALS), None)
     if "year" in present and present & _NEW_WORDS:
         occasion = occasion or "New Year"
-    item = None
-    if template == "new_stock":
+    joined = " ".join(tokens)
+    rupees = _RUPEES_OFF.search(joined)
+    discount_text = None
+    if discount:
+        discount_text = f"{discount}%"
+    elif rupees and not percent:
+        discount_text = f"₹{rupees.group(1) or rupees.group(2)} off"
+
+    item = " aur ".join(shop_items) or None
+    if item is None:
+        unknown = _BEFORE_PAR.search(joined)
+        if unknown:
+            word = unknown.group(1)
+            if word not in _NOT_ITEMS | _OFFER_WORDS | _BROADCAST_VERBS | set(_FESTIVALS):
+                item = word.capitalize() if word.isascii() else word
+
+    if present & _NEW_WORDS and present & _ARRIVAL_WORDS:
+        template = "new_stock"
         match = _NEW_ITEM.search(normalized)
-        if match:
+        if match:  # keeps the spoken words, e.g. "Basmati Chawal"
             words = [w for w in match.group(1).split() if w not in {"stock", "saman", "samaan", "maal", "item", ","}]
-            item = " ".join(w.capitalize() if w.isascii() else w for w in words)[:40] or None
+            item = " ".join(w.capitalize() if w.isascii() else w for w in words) or item
+    elif "weekend" in present:
+        template = "weekend"
+    elif item and not occasion:
+        template = "item"  # an item discount, with no festival greeting
+    else:
+        template = "festival"
     return {"template": template, "occasion": occasion if template == "festival" else None,
-            "discount_percent": discount, "item_name": item}
+            "discount_percent": discount, "discount_text": discount_text,
+            "item_name": item[:40] if item else None}
 
 
 COMMAND_VOCAB = (set(_TABS) | _NAV_VERBS | set(_GENDERS) | set(_LANGUAGE_WORDS) | _VOICE_TRIGGERS
@@ -232,7 +259,7 @@ def _english_speech(result: dict) -> str | None:
         item = result["lines"][result["missing_amount_lines"][0]]["item_name"]
         return f"There is no saved rate for {item}. How many rupees?"
     if status == "retry":
-        if result["prompt"].startswith("Kis customer"):
+        if "Kis customer" in result["prompt"]:
             return "Whose account is this? Please say it again with the name."
         return "I could not hear that clearly. Please say it again."
     if status == "unknown":

@@ -443,7 +443,9 @@ def resolve_draft(conn: sqlite3.Connection, shop_id: int, draft: dict, confidenc
             response.update(status="new_customer", new_customer_name=name,
                             prompt=f"{name} list mein nahi hai. Naya customer jodein?")
         else:
-            response.update(status="retry", prompt=WHO_PROMPT)
+            understood = ", ".join(_line_phrase(line) for line in lines if line["amount_paise"])
+            prompt = f"{understood} samajh gaya. {WHO_PROMPT}" if understood else WHO_PROMPT
+            response.update(status="retry", prompt=prompt)
         return response
 
     if customer:

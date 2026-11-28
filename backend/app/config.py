@@ -19,3 +19,6 @@ LLM_PROVIDER = os.getenv("LLM_PROVIDER", "sarvam").strip()
 LLM_MODEL = os.getenv("LLM_MODEL", "sarvam-105b").strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 DATABASE_PATH = os.getenv("DATABASE_PATH", "").strip() or "./data/bolpe.db"
+# Demo-mode neural voices send spoken text to Microsoft (see app/neural_tts.py). Any value other
+# than a clear "yes" turns them off, so a typo can never send data out by accident.
+NEURAL_TTS_ENABLED = _as_bool(os.getenv("NEURAL_TTS_ENABLED"), True)

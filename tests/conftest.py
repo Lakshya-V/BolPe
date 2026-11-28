@@ -16,6 +16,26 @@ def no_network(monkeypatch):
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", blocked)
 
+    # edge-tts talks over aiohttp, which the httpx guard cannot see.
+    import aiohttp
+
+    monkeypatch.setattr(aiohttp.ClientSession, "_ws_connect", blocked)
+    monkeypatch.setattr(aiohttp.ClientSession, "_request", blocked)
+
+
+@pytest.fixture(autouse=True)
+def offline_neural_voice(monkeypatch):
+    """By default the demo neural voice behaves as if there is no internet. Tests may override."""
+    from app import neural_tts
+
+    async def offline(_text, _voice):
+        raise OSError("offline in tests")
+
+    monkeypatch.setattr(neural_tts, "_fetch_mp3", offline)
+    neural_tts.reset_cooldown()
+    yield
+    neural_tts.reset_cooldown()
+
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
@@ -27,6 +47,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "MOCK_MODE", True)
     monkeypatch.setattr(config, "SARVAM_API_KEY", "")
     monkeypatch.setattr(config, "OPENAI_API_KEY", "")
+    monkeypatch.setattr(config, "NEURAL_TTS_ENABLED", True)
     monkeypatch.setattr(limits, "BCRYPT_ROUNDS", 4)  # fast hashing in tests only
 
     from app.main import app

@@ -14,13 +14,17 @@ description: Voice pipeline conventions. Read before editing STT, TTS, LLM extra
 
 ## MOCK_MODE
 
-When `MOCK_MODE=true` or keys are blank, run deterministic rule/mock extraction with **no external network calls**. It handles typed or preset Hinglish, Hindi, and Tamil utterances, including:
+When `MOCK_MODE=true` or keys are blank, run deterministic rule/mock extraction with **no external network calls** (speech output is the one exception, below). It handles typed or preset Hinglish, Hindi, and Tamil utterances, including:
 
 - mid-sentence corrections
 - duplicate names
 - unknown customer
 - unknown item price
 - noisy low-confidence clips
+
+## Demo-mode speech output
+
+When live voice is off, `/api/voice/speak` uses `edge-tts` (`app/neural_tts.py`): `en-IN` Neerja / Prabhat, `hi-IN` Swara / Madhur, `ta-IN` Pallavi / Valluvar (female / male). Return base64 MP3 within a hard 3 s, else `{"fallback": "browser"}`; cool down 30 s only after two failures in a row. It sends the spoken text to Microsoft, so keep that disclosed, never log the text, and keep tests offline. The app must boot and work without internet.
 
 ## Intents
 
@@ -62,7 +66,7 @@ Need "stock", a known item, a quantity and exactly one add or set verb; otherwis
 
 ## Offer broadcast
 
-An offer or discount word plus a send or make word, with no customer and no khata words. Extract template, occasion, discount (1-90) and new item name only from what was said; never invent them. Voice prepares links; it never sends.
+An offer or discount word plus a send or make word, with no customer and no khata words. Extract template, occasion, `item_name` and `discount_text` (percent 1-90 or rupees off) only from what was said; never invent them. An item discount with no festival or weekend word uses the `item` template. Voice prepares links; it never sends.
 
 ## Deterministic math
 

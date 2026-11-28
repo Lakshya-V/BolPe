@@ -12,6 +12,8 @@ services:
       LLM_PROVIDER: ${LLM_PROVIDER:-sarvam}
       LLM_MODEL: ${LLM_MODEL:-sarvam-105b}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      # false = never send spoken text to Microsoft's edge-tts service (browser voice only)
+      NEURAL_TTS_ENABLED: ${NEURAL_TTS_ENABLED:-true}
       DATABASE_PATH: /app/data/bolpe.db
     volumes:
       - bolpe-data:/app/data

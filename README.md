@@ -10,7 +10,7 @@ docker compose up --build
 
 Open <http://localhost:8000>.
 
-No `.env` file and no API keys are needed: the app starts with `MOCK_MODE=true`, a built-in deterministic voice parser and a seeded demo shop (*Lakshmi Kirana & General Store*, fictional data).
+No `.env` file and no API keys are needed: the app starts with `MOCK_MODE=true`, a built-in deterministic voice parser and a seeded demo shop (*Lakshmi Kirana & General Store*, fictional data). Spoken replies use online Indian neural voices when there is internet; see [Voices](#voices-in-demo-mode) for what that sends.
 
 - Stop with `Ctrl+C`. Data persists in the `bolpe-data` Docker volume.
 - Reset the demo data with `docker compose down -v` (**this permanently deletes the ledger**).
@@ -19,7 +19,29 @@ No `.env` file and no API keys are needed: the app starts with `MOCK_MODE=true`,
 
 **Demo Shop PIN: `1234`.** It protects PIN change, shop name and UPI ID updates, customer anonymize, CSV export, Fresh Shop Reset and `/api/metrics`. Five wrong tries lock it for 60 seconds.
 
-On the Home tab, type a command into the text box, tap an example chip, pick from **Quick demo**, or press **बोलिए / Speak**.
+On the Home tab, type a command into the text box, tap an example chip, open **Quick demo**, or press **बोलिए / Speak**.
+
+### Quick demo presets
+
+**Quick demo** has 13 examples grouped by feature. Tap one to run it, or **Edit** to put it in the text box first.
+
+| Group | Example | What happens |
+| --- | --- | --- |
+| Udhaar | `Ramesh Gupta ka 20 rupaye udhaar likho` | ₹20 udhaar, straight to confirmation |
+| Udhaar | `Karthik ko 2 kilo cheeni udhaar do` | 2 kg at the saved rate (₹90 on fresh demo data) |
+| Udhaar | `Ramesh Gupta ko 2 kilo cheeni, nahi, 5 kilo kar do` | Mid-sentence correction: 5 kg (₹225), not 2 |
+| Udhaar | `Ramesh ko 100 rupaye udhaar` | Gupta (B-12) or Yadav (doodh)? |
+| Udhaar | `Suresh ko 2 kilo cheeni udhaar do` | Not a customer yet, so offers to add Suresh |
+| Cash & Jama | `Cash mein 3 litre doodh bika` | Cash sale, no customer |
+| Cash & Jama | `Ramesh Gupta ne 500 jama kiye` | Payment received |
+| Cash & Jama | `Ramesh Gupta ne 5000 jama kiye` | Warns of a ₹3,685 advance (on fresh demo data) |
+| Stock | `20 kilo cheeni stock mein add karo` | Adds stock immediately |
+| Stock | `Kya khatam hone wala hai?` | Lists low stock |
+| Offers & Reminders | `Cheeni par 10% discount offer sabko bhejo` | Prepares item-discount WhatsApp links |
+| Offers & Reminders | `Ramesh Gupta ko reminder bhejo` | WhatsApp reminder preview |
+| Q&A | `Aaj ka hisaab kya hai?` | Spoken business summary |
+
+### More commands to try
 
 | Say or type | What it shows |
 | --- | --- |
@@ -32,7 +54,7 @@ On the Home tab, type a command into the text box, tap an example chip, pick fro
 | `கார்த்திக் இரண்டு கிலோ சர்க்கரை` | Tamil sale |
 | `Ramesh Gupta ka kitna baaki hai` | Balance question |
 
-Nothing is saved until you confirm. After confirming you have **10 seconds** to **Undo**; undo adds reversal entries and never erases history. The **Noisy clip** quick demo shows the "please repeat" path.
+No khata or cash entry is saved until you confirm. After confirming you have **10 seconds** to **Undo**; undo adds reversal entries and never erases history.
 
 ### Hands-free confirmation
 
@@ -76,6 +98,8 @@ Sales deduct tracked stock and undo restores it. Voice stock changes apply immed
 
 On **Customers**, pick **Festival Offer**, **Weekend Discount** or **New Stock Arrived**, or say `Diwali 10% discount offer sabko bhejo` or `Naya basmati chawal aaya hai offer banao`. BolPe prepares one WhatsApp link per customer with a phone; you send each one yourself.
 
+**Discount on a particular item:** fill **Item Name** (or tap a shop item) and **Discount / Offer** (`10%`, `₹5 off`, `Buy 2 get 1 free`), with or without a template. A bare number is rejected because it could mean percent or rupees. By voice: `Cheeni par 10% discount offer sabko bhejo` or `Atta par 5 rupaye off offer banao`. Spoken percentages above 90 are left out, so always check the preview.
+
 > **Demo phone numbers** use the series `9190000000NN`. We know of no officially reserved fictitious range for Indian mobiles, so **do not press send** while using demo data.
 
 ### More to try
@@ -87,6 +111,22 @@ On **Customers**, pick **Festival Offer**, **Weekend Discount** or **New Stock A
 **Settings → Fresh Shop Reset** (PIN required) **permanently deletes** all customers and ledger data, and clears stock tracking and the UPI ID. Items, rates, shop name and PIN stay. It is meant for wiping demo or test data. Afterwards, set your shop and owner name in **Settings → Dukaan**, change the PIN, and set your UPI ID.
 
 > **About the mic:** in demo mode, **Speak** uses the browser's own speech recognition (try Chrome or Edge). It needs no API key, but the browser may use its vendor's online speech service. If your browser has none, use the text box, chips or Quick demo. Fonts load from Google Fonts and fall back to system fonts offline.
+
+### Voices in demo mode
+
+With `MOCK_MODE=true` (or no Sarvam key), spoken replies use Indian neural voices through the [`edge-tts`](https://pypi.org/project/edge-tts/) package. It is installed by `pip install -r backend/requirements.txt` (and in the Docker image) and needs no API key.
+
+| Language | Female | Male |
+| --- | --- | --- |
+| English | `en-IN-NeerjaNeural` | `en-IN-PrabhatNeural` |
+| Hindi / Hinglish | `hi-IN-SwaraNeural` | `hi-IN-MadhurNeural` |
+| Tamil | `ta-IN-PallaviNeural` | `ta-IN-ValluvarNeural` |
+
+> **Privacy:** to make the audio, **the text being spoken is sent to Microsoft's online speech service**. It can include customer names, amounts and balances. Understanding commands and all money maths stay on your server. `edge-tts` uses the service behind Edge's "Read aloud"; it is not an officially supported API and could stop working. Do not use it with real customer data unless that is acceptable to you.
+>
+> **To turn it off,** set `NEURAL_TTS_ENABLED=false` in `.env` and restart (`docker compose up -d`, or restart `uvicorn`). BolPe then sends nothing to Microsoft's `edge-tts` service and speaks with the browser's voice. This does not make the app fully offline: some browsers' own voices and speech recognition use their vendor's online services, and fonts load from Google Fonts.
+
+Audio usually starts after about 1–2 seconds. If it takes more than 3 seconds, or there is no internet, that sentence uses the browser's voice. After two failures in a row the browser voice is used for 30 seconds without waiting.
 
 ## 3. Test the mic on a phone
 
@@ -154,6 +194,7 @@ Everything is optional. To change a setting, copy `.env.example` to `.env`. Neve
 | `LLM_PROVIDER` | `sarvam` | `sarvam` or `openai` |
 | `LLM_MODEL` | `sarvam-105b` | LLM model ID |
 | `OPENAI_API_KEY` | blank | Used when `LLM_PROVIDER=openai` |
+| `NEURAL_TTS_ENABLED` | `true` | Demo-mode `edge-tts` voices. `false` (or any value other than `true`, `1`, `yes`, `on`) uses the browser voice only |
 | `DATABASE_PATH` | `/app/data/bolpe.db` in Docker, `./data/bolpe.db` locally | SQLite file. In Docker, keep it inside `/app/data` or the data will not persist |
 
 Live mode caps each upstream call at 2.5 seconds and falls back to browser speech or text input on failure.

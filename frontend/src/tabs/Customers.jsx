@@ -43,7 +43,7 @@ export default function Customers({
       </header>
 
       <OfferCard language={settings?.preferred_language === "en-IN" ? "en-IN" : "hi-IN"} notify={notify}
-        request={offerRequest} onRequestHandled={onOfferHandled} />
+        request={offerRequest} onRequestHandled={onOfferHandled} refreshKey={refreshKey} />
 
       <label className="search">
         <Icon name="search" size={18} />

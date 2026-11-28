@@ -111,11 +111,21 @@ class ItemUpdate(StrictModel):
 
 
 class OfferRequest(StrictModel):
-    template: Literal["festival", "weekend", "new_stock"]
+    template: Literal["festival", "weekend", "new_stock", "item"]
     occasion: str | None = Field(default=None, max_length=40)
     discount_percent: int | None = Field(default=None, ge=1, le=90)
+    discount_text: str | None = Field(default=None, max_length=40)  # wins over discount_percent
     item_name: str | None = Field(default=None, max_length=40)
     language: Literal["hi-IN", "en-IN"] = "hi-IN"
+
+    @model_validator(mode="after")
+    def _meaningful_offer(self):
+        text = clean_text(self.discount_text)
+        if text and text.replace(".", "", 1).isdigit():
+            raise ValueError("Say what the number means, for example 10% or ₹5 off")
+        if self.template == "item" and not (clean_text(self.item_name) or text or self.discount_percent):
+            raise ValueError("An item offer needs an item or a discount")
+        return self
 
 
 class PinChange(StrictModel):
