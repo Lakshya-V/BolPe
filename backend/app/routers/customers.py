@@ -1,9 +1,9 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app import database, ledger_service, timeutil, voice_pipeline
+from app import database, ledger_service, offers, stock, timeutil, voice_pipeline
 from app.auth import current_shop_id, require_shop_pin
 from app.money import format_rupees, normalize_phone
-from app.schemas import CustomerCreate, CustomerUpdate, ItemUpdate
+from app.schemas import CustomerCreate, CustomerUpdate, ItemUpdate, OfferRequest
 
 router = APIRouter(tags=["customers"])
 
@@ -147,24 +147,31 @@ def mark_reminder_sent(customer_id: int, shop_id: int = Depends(current_shop_id)
         return ledger_service.customer_view(_require(conn, shop_id, customer_id))
 
 
+@router.post("/api/customers/offer-links")
+def offer_links(body: OfferRequest, shop_id: int = Depends(current_shop_id)) -> dict:
+    """WhatsApp links for active customers with a phone. Builds links only; sends nothing."""
+    with database.connect() as conn:
+        result = offers.offer_links(conn, shop_id, **body.model_dump())
+    return {**result, "mock_mode": not voice_pipeline.live_voice_enabled()}
+
+
 @router.get("/api/items")
 def list_items(shop_id: int = Depends(current_shop_id)) -> list[dict]:
     with database.connect() as conn:
-        return [dict(r) for r in conn.execute(
-            "SELECT id, name, unit, unit_price_paise, cost_price_paise FROM items WHERE shop_id = ? ORDER BY id",
-            (shop_id,))]
+        return stock.list_items(conn, shop_id)
 
 
 @router.patch("/api/items/{item_id}")
 def update_item(item_id: int, body: ItemUpdate, shop_id: int = Depends(current_shop_id)) -> dict:
     fields = body.model_dump(exclude_unset=True)
     with database.connect() as conn, database.write_tx(conn):
-        if conn.execute("SELECT 1 FROM items WHERE id = ? AND shop_id = ?", (item_id, shop_id)).fetchone() is None:
-            raise HTTPException(status_code=404, detail="Item not found")
-        for column in ("unit_price_paise", "cost_price_paise"):
-            if column in fields:
+        stock.get_item(conn, shop_id, item_id)  # 404 if it is not this shop's item
+        for column in ("unit_price_paise", "cost_price_paise", "low_stock_threshold_milli"):
+            if column in fields:  # fixed column names; values are parameterized
                 conn.execute(f"UPDATE items SET {column} = ? WHERE id = ? AND shop_id = ?",
                              (fields[column], item_id, shop_id))
-        return dict(conn.execute(
-            "SELECT id, name, unit, unit_price_paise, cost_price_paise FROM items WHERE id = ? AND shop_id = ?",
-            (item_id, shop_id)).fetchone())
+        if "stock_milli" in fields:
+            stock.set_stock(conn, shop_id, item_id, fields["stock_milli"])
+        if "add_stock_milli" in fields:
+            stock.add_stock(conn, shop_id, item_id, fields["add_stock_milli"])
+        return stock.get_item(conn, shop_id, item_id)

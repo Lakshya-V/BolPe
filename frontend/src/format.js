@@ -30,6 +30,14 @@ export function quantity(milli, unit) {
   return `${milli / 1000} ${UNIT[unit] || unit || ""}`.trim();
 }
 
+/** "2", "0.25" -> integer thousandths of a unit (max 1,000), without floating-point maths. */
+export function quantityToMilli(text) {
+  const match = /^(\d{1,4})(?:\.(\d{1,3}))?$/.exec(String(text ?? "").trim());
+  if (!match) return null;
+  const milli = Number(match[1]) * 1000 + Number((match[2] || "").padEnd(3, "0"));
+  return milli > 0 && milli <= 1_000_000 ? milli : null;
+}
+
 export function daysSince(iso) {
   return Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 86_400_000));
 }

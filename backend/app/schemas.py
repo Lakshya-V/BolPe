@@ -1,8 +1,9 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.limits import MAX_AMOUNT_PAISE, MAX_QUANTITY_MILLI
+from app.limits import MAX_AMOUNT_PAISE, MAX_QUANTITY_MILLI, MAX_STOCK_MILLI
+from app.offers import clean_text
 
 Language = Literal["hi-IN", "ta-IN", "en-IN"]
 VoiceGender = Literal["female", "male"]
@@ -89,13 +90,50 @@ class CustomerUpdate(StrictModel):
     is_doorstep: bool | None = None
 
 
+StockLevel = Annotated[int, Field(ge=0, le=MAX_STOCK_MILLI)]
+
+
 class ItemUpdate(StrictModel):
     unit_price_paise: Paise | None = None
     cost_price_paise: Annotated[int, Field(ge=0, le=MAX_AMOUNT_PAISE)] | None = None
+    stock_milli: StockLevel | None = None  # explicit null stops tracking
+    low_stock_threshold_milli: StockLevel | None = None
+    add_stock_milli: Annotated[int, Field(gt=0, le=MAX_STOCK_MILLI)] | None = None
+
+    @model_validator(mode="after")
+    def _consistent_stock_change(self):
+        sent = self.model_fields_set
+        if "add_stock_milli" in sent and (self.add_stock_milli is None or "stock_milli" in sent):
+            raise ValueError("Send either add_stock_milli or stock_milli")
+        if "low_stock_threshold_milli" in sent and self.low_stock_threshold_milli is None:
+            raise ValueError("Low-stock threshold cannot be empty")
+        return self
+
+
+class OfferRequest(StrictModel):
+    template: Literal["festival", "weekend", "new_stock"]
+    occasion: str | None = Field(default=None, max_length=40)
+    discount_percent: int | None = Field(default=None, ge=1, le=90)
+    item_name: str | None = Field(default=None, max_length=40)
+    language: Literal["hi-IN", "en-IN"] = "hi-IN"
 
 
 class PinChange(StrictModel):
     new_pin: str = Field(pattern=r"^\d{4}$")
+
+
+class ProfileUpdate(StrictModel):
+    shop_name: str = Field(min_length=1, max_length=60)
+    owner_name: str = Field(min_length=1, max_length=60)
+
+    @field_validator("shop_name", "owner_name")
+    @classmethod
+    def _single_printable_line(cls, value: str) -> str:
+        # These names go into WhatsApp messages and the UPI QR.
+        text = clean_text(value)
+        if text is None:
+            raise ValueError("Name cannot be blank")
+        return text
 
 
 class UpiUpdate(StrictModel):

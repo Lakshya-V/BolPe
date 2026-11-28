@@ -15,6 +15,7 @@ const POPUP_STATUSES = new Set(["ready", "disambiguate", "new_customer", "needs_
 
 export default function Home({
   health, settings, refreshKey, refresh, notify, goTo, withPin, forgetPin, voiceRequest, onVoiceRequestHandled,
+  openOffer,
 }) {
   const [summary, setSummary] = useState(null);
   const [recent, setRecent] = useState([]);
@@ -70,6 +71,7 @@ export default function Home({
   function handleResult(result, transcript) {
     if (POPUP_STATUSES.has(result.status)) {
       setFlow({ result, transcript });
+      if (result.stock_updates?.length) refresh();
       return;
     }
     if (result.intent === "undo" && result.undo_group_id) {
@@ -82,6 +84,7 @@ export default function Home({
     if (result.intent === "navigate") goTo(result.navigate_to);
     else if (result.intent === "set_voice") refresh(); // reload the saved voice settings
     else if (result.export_csv) voiceExport();
+    else if (result.offer) openOffer(result.offer);
   }
 
   async function submitText(utterance, confidence = 1) {

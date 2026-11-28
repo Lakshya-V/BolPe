@@ -64,7 +64,7 @@ def test_zero_key_boot_runs_demo_without_network(client):
 def test_seed_balances_equal_ledger_sum_with_aging_buckets(client, db):
     customers = client.get("/api/customers").json()
     assert len(customers) == 12
-    assert len(client.get("/api/items").json()) == 5
+    assert len(client.get("/api/items").json()) == 6
     assert_ledger_consistent(db)
 
     gupta = customer_by_name(client, "Ramesh Gupta")
@@ -1259,3 +1259,476 @@ def test_voice_can_never_change_the_pin(client, db, utterance):
 def test_commands_do_not_swallow_ledger_speech(client, db, utterance, intent):
     customers, items = catalogs(db)
     assert voice_pipeline.parse_utterance(utterance, customers, items).intent == intent
+
+
+# ---------------------------------------------------------------- Improvement Phase 2: stock, offers, reset
+
+from urllib.parse import unquote
+
+
+def item(client, name):
+    return next(i for i in client.get("/api/items").json() if i["name"] == name)
+
+
+def stock_of(client, name):
+    return item(client, name)["stock_milli"]
+
+
+def commit_utterance(client, text, **extra):
+    draft = process(client, text)
+    assert draft["status"] == "ready", draft
+    saved = commit_key(client, draft["idempotency_key"], **extra)
+    assert saved.status_code == 200, saved.text
+    return saved.json()
+
+
+def patch_item(client, name, **body):
+    return client.patch(f"/api/items/{item(client, name)['id']}", json=body)
+
+
+# ---- seed & migration
+
+def test_seed_demonstrates_tracked_low_and_untracked_items(client, db):
+    items = {i["name"]: i for i in client.get("/api/items").json()}
+    assert {n: i["stock_milli"] for n, i in items.items()} == {
+        "Cheeni": 25_000, "Atta": None, "Toor Dal": None, "Milk": 4_000, "Sunflower Oil": None, "Rice": 15_000}
+    assert all(i["low_stock_threshold_milli"] == 5_000 for i in items.values())
+    assert [n for n, i in items.items() if i["is_low_stock"]] == ["Milk"]
+    with db() as conn:  # backdated seed sales never consumed the opening stock
+        assert conn.execute("SELECT COUNT(*) FROM ledger_entries WHERE stock_deducted_milli IS NOT NULL").fetchone()[0] == 0
+
+
+def test_previous_build_database_gains_stock_columns_without_changes(tmp_path, monkeypatch):
+    """A database from the cash-sale build upgrades with every item untracked."""
+    from app import config, database, limits
+
+    monkeypatch.setattr(config, "DATABASE_PATH", str(tmp_path / "prev.db"))
+    monkeypatch.setattr(limits, "BCRYPT_ROUNDS", 4)
+    database.initialize_db()
+    new_columns = {"items": ("stock_milli", "low_stock_threshold_milli", "stock_epoch"),
+                   "ledger_entries": ("stock_deducted_milli", "stock_epoch")}
+    with database.connect() as conn:  # roll the schema back to the previous build's shape
+        for table, columns in new_columns.items():
+            for column in columns:
+                conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+        history = conn.execute("SELECT id, group_id, amount_paise FROM ledger_entries ORDER BY id").fetchall()
+        rates = conn.execute("SELECT id, unit_price_paise FROM items ORDER BY id").fetchall()
+
+    database.initialize_db()
+    database.initialize_db()  # idempotent
+
+    with database.connect() as conn:
+        assert [tuple(r) for r in conn.execute("SELECT id, group_id, amount_paise FROM ledger_entries ORDER BY id")] \
+            == [tuple(r) for r in history]
+        assert [tuple(r) for r in conn.execute("SELECT id, unit_price_paise FROM items ORDER BY id")] \
+            == [tuple(r) for r in rates]
+        rows = conn.execute("SELECT stock_milli, low_stock_threshold_milli, stock_epoch FROM items").fetchall()
+        assert {tuple(r) for r in rows} == {(None, 5_000, 0)}
+        assert ledger_store.balance_mismatches(conn, 1) == []
+
+
+# ---- automatic deduction & undo restore
+
+@pytest.mark.parametrize("utterance", ["Karthik ko 2 kilo cheeni likh do", "Cash mein 2 kilo cheeni biki"])
+def test_sale_deducts_on_commit_not_preview_and_undo_restores(client, db, utterance):
+    draft = process(client, utterance)
+    assert stock_of(client, "Cheeni") == 25_000  # preview changes nothing
+    group = commit_key(client, draft["idempotency_key"]).json()["group_id"]
+    assert stock_of(client, "Cheeni") == 23_000
+    assert commit_key(client, draft["idempotency_key"]).json()["replayed"] is True
+    assert stock_of(client, "Cheeni") == 23_000  # replay never deducts twice
+    assert client.post(f"/api/ledger/undo/{group}").status_code == 200
+    assert stock_of(client, "Cheeni") == 25_000
+    assert client.post(f"/api/ledger/undo/{group}").status_code == 409
+    assert stock_of(client, "Cheeni") == 25_000  # and never restores twice
+    assert_ledger_consistent(db)
+
+
+def test_multi_line_sale_deducts_each_tracked_item_atomically(client):
+    saved = commit_utterance(client, "Karthik ko 2 kilo cheeni aur 1 litre milk aur 3 kilo atta")
+    assert (stock_of(client, "Cheeni"), stock_of(client, "Milk"), stock_of(client, "Atta")) == (23_000, 3_000, None)
+    client.post(f"/api/ledger/undo/{saved['group_id']}")
+    assert (stock_of(client, "Cheeni"), stock_of(client, "Milk"), stock_of(client, "Atta")) == (25_000, 4_000, None)
+
+
+def test_payments_and_amount_only_sales_leave_stock_alone(client):
+    commit_utterance(client, "Ramesh Gupta ne 100 rupaye diye")
+    commit_utterance(client, "Cash sale 150")
+    saved = commit_utterance(client, "Karthik ko 50 rupaye ki cheeni")  # no weight was said
+    assert saved["entries"][0]["quantity_milli"] is None
+    assert (stock_of(client, "Cheeni"), stock_of(client, "Milk"), stock_of(client, "Rice")) == (25_000, 4_000, 15_000)
+
+
+def test_stock_clamps_at_zero_and_undo_returns_only_what_was_taken(client):
+    saved = commit_utterance(client, "Cash mein 10 litre milk biki")  # only 4 L on the shelf
+    assert saved["entries"][0]["amount_paise"] == 60_000  # the sale itself is recorded in full
+    assert stock_of(client, "Milk") == 0
+    client.post(f"/api/ledger/undo/{saved['group_id']}")
+    assert stock_of(client, "Milk") == 4_000  # not 10
+
+
+def test_sale_from_empty_shelf_stays_zero(client):
+    patch_item(client, "Milk", stock_milli=0)
+    saved = commit_utterance(client, "Cash mein 2 litre milk biki")
+    assert stock_of(client, "Milk") == 0
+    client.post(f"/api/ledger/undo/{saved['group_id']}")
+    assert stock_of(client, "Milk") == 0
+
+
+def test_untracked_items_stay_null_through_sale_and_undo(client, db):
+    saved = commit_utterance(client, "Karthik ko 3 kilo atta likh do")
+    assert stock_of(client, "Atta") is None
+    client.post(f"/api/ledger/undo/{saved['group_id']}")
+    assert stock_of(client, "Atta") is None
+    oil = process(client, "Priya Nair ko 1 litre sunflower oil")
+    client.post("/api/voice/resolve", json={"idempotency_key": oil["idempotency_key"], "amounts": {"0": 22_000}})
+    assert commit_key(client, oil["idempotency_key"]).status_code == 200
+    assert stock_of(client, "Sunflower Oil") is None
+
+
+def test_enabling_tracking_between_sale_and_undo_does_not_invent_stock(client):
+    saved = commit_utterance(client, "Karthik ko 3 kilo atta likh do")
+    patch_item(client, "Atta", stock_milli=30_000)
+    client.post(f"/api/ledger/undo/{saved['group_id']}")
+    assert stock_of(client, "Atta") == 30_000
+
+
+@pytest.mark.parametrize("change,expected", [
+    ({"stock_milli": 50_000}, 50_000),     # recounted: the new count is the truth
+    ({"stock_milli": None}, None),         # tracking switched off
+    ({"add_stock_milli": 10_000}, 35_000),  # new delivery: the sale is still given back
+])
+def test_undo_respects_stock_changes_made_after_the_sale(client, change, expected):
+    saved = commit_utterance(client, "Karthik ko 2 kilo cheeni likh do")
+    assert patch_item(client, "Cheeni", **change).status_code == 200
+    assert client.post(f"/api/ledger/undo/{saved['group_id']}").status_code == 200
+    assert stock_of(client, "Cheeni") == expected
+
+
+# ---- manual stock API
+
+def test_patch_item_stock_toggle_add_and_low_badge(client):
+    assert patch_item(client, "Atta", stock_milli=0).json()["is_low_stock"] is True
+    added = patch_item(client, "Atta", add_stock_milli=12_500).json()
+    assert (added["stock_milli"], added["is_tracked"], added["is_low_stock"]) == (12_500, True, False)
+    assert patch_item(client, "Atta", low_stock_threshold_milli=12_500).json()["is_low_stock"] is True
+    off = patch_item(client, "Atta", stock_milli=None).json()
+    assert (off["stock_milli"], off["is_tracked"], off["is_low_stock"]) == (None, False, False)
+    # "+ Stock" on an untracked item turns tracking on.
+    assert patch_item(client, "Atta", add_stock_milli=2_000).json()["stock_milli"] == 2_000
+    # Editing rates leaves stock alone.
+    assert patch_item(client, "Cheeni", unit_price_paise=4_600).json()["stock_milli"] == 25_000
+
+
+@pytest.mark.parametrize("body", [
+    {"stock_milli": -1}, {"add_stock_milli": 0}, {"add_stock_milli": -5}, {"add_stock_milli": None},
+    {"add_stock_milli": 1, "stock_milli": 1}, {"low_stock_threshold_milli": None},
+    {"stock_milli": 100_000_001}, {"add_stock_milli": 100_000_000}, {"stock_epoch": 9},
+])
+def test_patch_item_rejects_bad_stock_values(client, body):
+    assert patch_item(client, "Cheeni", **body).status_code == 422
+    assert stock_of(client, "Cheeni") == 25_000
+
+
+# ---- voice stock commands
+
+@pytest.mark.parametrize("utterance,expected", [
+    ("20 kilo cheeni stock mein add karo", {"Cheeni": 45_000}),
+    ("Add 10 litre milk stock", {"Milk": 14_000}),
+    ("Atta ka stock 30 kilo set karo", {"Atta": 30_000}),
+    ("चीनी का स्टॉक 40 किलो सेट करो", {"Cheeni": 40_000}),
+    ("oil ka stock 5 add karo", {"Sunflower Oil": 5_000}),
+    ("500 gram cheeni stock mein jodo", {"Cheeni": 25_500}),
+    ("20 kilo cheeni aur 10 litre milk stock mein add karo", {"Cheeni": 45_000, "Milk": 14_000}),
+    ("20 kilo cheeni stock mein add karo, nahi, 30 kilo", {"Cheeni": 55_000}),
+    ("basmati chawal stock 10 kilo add karo", {"Rice": 25_000}),
+])
+def test_voice_add_and_set_stock(client, db, utterance, expected):
+    with db() as conn:
+        drafts = conn.execute("SELECT COUNT(*) FROM pending_entries").fetchone()[0]
+    entries = ledger_count(db)
+    result = process(client, utterance)
+    assert result["intent"] in ("stock_add", "stock_set") and result["status"] == "answer", result
+    assert {n: stock_of(client, n) for n in expected} == expected
+    assert {u["name"]: u["after_milli"] for u in result["stock_updates"]} == expected
+    assert ledger_count(db) == entries  # stock speech never writes the khata
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM pending_entries").fetchone()[0] == drafts
+
+
+def test_voice_stock_answer_reads_back_old_and_new_counts(client):
+    assert process(client, "20 kilo cheeni stock mein add karo")["answer"] == "Cheeni ka stock 25 kg se 45 kg ho gaya."
+    assert process(client, "Atta ka stock 30 kilo set karo")["answer"] == "Atta ka stock 30 kg (tracking shuru)."
+
+
+def test_voice_stop_tracking(client):
+    result = process(client, "Cheeni ka stock tracking band karo")
+    assert (result["intent"], result["status"]) == ("stock_untrack", "answer")
+    assert stock_of(client, "Cheeni") is None
+    commit_utterance(client, "Cash mein 2 kilo cheeni biki")
+    assert stock_of(client, "Cheeni") is None
+
+
+@pytest.mark.parametrize("utterance", [
+    "cheeni stock 20 kilo", "cheeni ka stock add karo", "stock add karo 20 kilo",
+    "add 20 kilo cheeni set stock", "2000 kilo cheeni stock add karo", "20 kilo cheeni aur 5 stock add karo",
+])
+def test_unclear_stock_speech_changes_nothing(client, db, utterance):
+    before, entries = client.get("/api/items").json(), ledger_count(db)
+    result = process(client, utterance)
+    assert result["intent"] == "stock_unclear", result
+    assert result["idempotency_key"] is None
+    assert client.get("/api/items").json() == before and ledger_count(db) == entries
+
+
+def test_low_confidence_stock_command_changes_nothing(client):
+    assert process(client, "Atta ka stock 30 kilo set karo", confidence=0.4)["status"] == "retry"
+    assert stock_of(client, "Atta") is None
+
+
+@pytest.mark.parametrize("utterance", [
+    "Kya khatam hone wala hai?", "Low stock items dikhao", "kam stock dikhao", "क्या खत्म होने वाला है",
+])
+def test_voice_low_stock_query(client, utterance):
+    result = process(client, utterance)
+    assert (result["intent"], result["status"]) == ("low_stock_query", "answer")
+    assert result["answer"] == "Kam stock: Milk 4 litre. Mangwa lijiye."
+    assert [i["name"] for i in result["low_stock"]] == ["Milk"]
+
+
+def test_low_stock_query_follows_sales_and_handles_no_tracking(client):
+    commit_utterance(client, "Cash mein 11 kilo rice biki")
+    assert {i["name"] for i in process(client, "kya khatam hone wala hai")["low_stock"]} == {"Milk", "Rice"}
+    for name in ("Cheeni", "Milk", "Rice"):
+        patch_item(client, name, stock_milli=None)
+    assert process(client, "kya khatam hone wala hai")["answer"] == "Abhi kisi item ka stock track nahi ho raha."
+
+
+def test_stock_speech_is_spoken_in_english(client):
+    client.patch("/api/settings/voice", json={"preferred_language": "en-IN"})
+    assert process(client, "Add 10 litre milk stock")["speech_text"] == "Milk stock changed from 4 litre to 14 litre."
+
+
+@pytest.mark.parametrize("utterance,intent", [
+    ("Koi restock suggestion?", "summary_query"),
+    ("Ramesh Gupta ko 2 kilo cheeni stock se likh do", "credit_sale"),
+    ("Ramesh Gupta ko 10 rupaye discount", "credit_sale"),
+    ("Ramesh Gupta ne 500 offer wale jama kiye", "payment_received"),
+    ("sabko reminder bhejo", "send_reminder"),
+    ("Cash mein 2 kilo cheeni biki", "cash_sale"),
+])
+def test_stock_and_offer_words_do_not_swallow_other_speech(client, db, utterance, intent):
+    customers, items = catalogs(db)
+    assert voice_pipeline.parse_utterance(utterance, customers, items).intent == intent
+
+
+# ---- offer broadcast
+
+def offer_links_for(client, **body):
+    response = client.post("/api/customers/offer-links", json=body)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_offer_links_cover_active_customers_with_phones_only(client, db):
+    result = offer_links_for(client, template="festival", occasion="Diwali", discount_percent=10)
+    names = {r["name"] for r in result["recipients"]}
+    assert len(result["recipients"]) == 11 and "Ramesh Yadav" not in names
+    assert result["skipped_no_phone"] == 1 and result["mock_mode"] is True
+    assert all(r["is_test_number"] for r in result["recipients"])
+    for r in result["recipients"]:
+        assert re.fullmatch(r"https://wa\.me/\d+\?text=[^ &#]+", r["wa_link"])
+        assert r["wa_link"].startswith(f"https://wa.me/{r['phone']}?text=")
+        message = unquote(r["wa_link"].split("?text=")[1])
+        assert message == r["message"]
+        assert r["name"] in message and "Diwali" in message and "10% discount" in message
+        assert "Lakshmi Kirana & General Store" in message and "baaki" not in message  # never leaks dues
+
+    sunita = customer_by_name(client, "Sunita Sharma")
+    client.delete(f"/api/customers/{sunita['id']}?confirm=true", headers=PIN)
+    after = offer_links_for(client, template="weekend")
+    assert len(after["recipients"]) == 10 and after["skipped_no_phone"] == 1
+    assert not any("Deleted" in r["name"] for r in after["recipients"])
+
+
+@pytest.mark.parametrize("body,expected,absent", [
+    ({"template": "festival"}, ["Tyohaar ki shubhkamnayein", "khaas offer"], "%"),
+    ({"template": "weekend", "discount_percent": 15}, ["Is weekend", "15% discount"], "Tyohaar"),
+    ({"template": "new_stock", "item_name": "Basmati Chawal"}, ["Basmati Chawal aa gaya hai"], "%"),
+    ({"template": "new_stock"}, ["naya saman aa gaya hai"], "%"),
+    ({"template": "festival", "occasion": "Holi", "language": "en-IN"}, ["Hello", "Happy Holi", "a special offer"], "%"),
+])
+def test_offer_templates_never_invent_details(client, body, expected, absent):
+    message = offer_links_for(client, **body)["recipients"][0]["message"]
+    for bit in expected:
+        assert bit in message
+    assert absent not in message
+
+
+def test_offer_text_is_encoded_and_flattened(client):
+    result = offer_links_for(client, template="new_stock", item_name="Dal & Rice #1\nCall now?x=1")
+    first = result["recipients"][0]
+    assert "\n" not in first["message"]
+    query = first["wa_link"].split("?text=")[1]
+    assert "&" not in query and "#" not in query and " " not in query
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"template": "spam"}, {"template": "festival", "discount_percent": 0},
+    {"template": "festival", "discount_percent": 91}, {"template": "festival", "occasion": "x" * 41},
+    {"template": "festival", "message": "custom"}, {"template": "festival", "language": "fr-FR"},
+])
+def test_offer_links_validation(client, body):
+    assert client.post("/api/customers/offer-links", json=body).status_code == 422
+
+
+def test_real_phone_numbers_are_not_labelled_test_numbers(client):
+    client.post("/api/customers", json={"name": "Real Person", "phone": "9876501234"})
+    flags = {r["name"]: r["is_test_number"] for r in offer_links_for(client, template="weekend")["recipients"]}
+    assert flags["Real Person"] is False and flags["Ramesh Gupta"] is True
+
+
+@pytest.mark.parametrize("utterance,offer", [
+    ("Diwali 10% discount offer sabko bhejo",
+     {"template": "festival", "occasion": "Diwali", "discount_percent": 10, "item_name": None}),
+    ("Naya basmati chawal aaya hai offer banao",
+     {"template": "new_stock", "occasion": None, "discount_percent": None, "item_name": "Basmati Chawal"}),
+    ("weekend discount 15 percent sabko bhejo",
+     {"template": "weekend", "occasion": None, "discount_percent": 15, "item_name": None}),
+    ("दिवाली ऑफर सबको भेजो",
+     {"template": "festival", "occasion": "Diwali", "discount_percent": None, "item_name": None}),
+])
+def test_voice_broadcast_offer_prepares_but_sends_nothing(client, db, utterance, offer):
+    entries = ledger_count(db)
+    result = process(client, utterance)
+    assert (result["intent"], result["status"]) == ("broadcast_offer", "action"), result
+    assert {k: result["offer"][k] for k in offer} == offer
+    assert result["idempotency_key"] is None and ledger_count(db) == entries
+    # The returned parameters are accepted as-is by the link endpoint.
+    assert offer_links_for(client, **result["offer"])["recipients"]
+
+
+# ---- PIN-gated fresh shop reset
+
+def table_counts(db):
+    with db() as conn:
+        return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in (
+            "shops", "items", "customers", "ledger_entries", "pending_entries", "daily_summaries", "item_stats")}
+
+
+def test_reset_requires_the_pin_and_changes_nothing_without_it(client, db):
+    before = table_counts(db)
+    assert client.post("/api/settings/reset-demo").status_code == 401
+    assert client.post("/api/settings/reset-demo", headers=WRONG_PIN).status_code == 401
+    assert table_counts(db) == before
+
+
+def test_reset_is_covered_by_the_pin_lockout(client, db):
+    before = table_counts(db)
+    codes = [client.post("/api/settings/reset-demo", headers=WRONG_PIN).status_code for _ in range(5)]
+    assert codes == [401, 401, 401, 401, 429]
+    assert client.post("/api/settings/reset-demo", headers=PIN).status_code == 429
+    assert table_counts(db) == before
+
+
+def test_reset_empties_the_shop_and_it_stays_empty_after_restart(client, db):
+    from app import database
+
+    commit_utterance(client, "Cash mein 2 kilo cheeni biki")
+    process(client, "Mahesh ko 1 kilo cheeni likh do")  # a pending draft holding a name
+    undone = commit_utterance(client, "Karthik ko 1 kilo atta likh do")
+    client.post(f"/api/ledger/undo/{undone['group_id']}")  # self-referencing reversal rows
+    rates = [(i["name"], i["unit_price_paise"], i["cost_price_paise"]) for i in client.get("/api/items").json()]
+
+    result = client.post("/api/settings/reset-demo", headers=PIN)
+    assert result.status_code == 200
+    assert result.json()["removed"]["customers"] == 12
+
+    database.initialize_db()  # restart must not re-seed
+    counts = table_counts(db)
+    assert counts == {"shops": 1, "items": 6, "customers": 0, "ledger_entries": 0, "pending_entries": 0,
+                      "daily_summaries": 0, "item_stats": 0}
+    with db() as conn:
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    items = client.get("/api/items").json()
+    assert [(i["name"], i["unit_price_paise"], i["cost_price_paise"]) for i in items] == rates
+    assert all(i["stock_milli"] is None for i in items)
+    settings = client.get("/api/settings").json()
+    assert settings["upi_id"] is None and settings["shop_name"] == "Lakshmi Kirana & General Store"
+    stats = summary(client)
+    assert stats["total_outstanding_paise"] == 0 and stats["last_30_days"]["total_sales_paise"] == 0
+    assert stats["top_items"] == [] and stats["top_overdue_customers"] == []
+    assert client.get("/api/customers").json() == [] and client.get("/api/ledger").json() == []
+
+
+def test_empty_shop_works_for_a_new_shopkeeper(client, db):
+    client.post("/api/settings/reset-demo", headers=PIN)
+    assert process(client, "aaj ka hisaab kya hai")["status"] == "answer"
+    assert offer_links_for(client, template="weekend")["recipients"] == []
+    draft = process(client, "Mahesh ko 1 kilo cheeni likh do")
+    assert draft["status"] == "new_customer"
+    client.post("/api/voice/resolve", json={"idempotency_key": draft["idempotency_key"], "create_customer": True})
+    assert commit_key(client, draft["idempotency_key"]).status_code == 200
+    assert_ledger_consistent(db)
+
+
+def test_reset_is_not_reachable_by_voice(client, db):
+    before = table_counts(db)
+    for phrase in ("reset demo", "fresh shop reset karo", "sab data delete karo"):
+        process(client, phrase)
+    after = table_counts(db)
+    assert {k: v for k, v in after.items() if k != "pending_entries"} == \
+        {k: v for k, v in before.items() if k != "pending_entries"}
+
+
+# ---------------------------------------------------------------- shop profile
+
+NEW_PROFILE = {"shop_name": "Sharma General Store", "owner_name": "Meena Sharma"}
+
+
+def profile(client):
+    settings = client.get("/api/settings").json()
+    return settings["shop_name"], settings["owner_name"]
+
+
+def test_profile_update_requires_the_pin(client):
+    original = profile(client)
+    assert client.put("/api/settings/profile", json=NEW_PROFILE).status_code == 401
+    assert client.put("/api/settings/profile", json=NEW_PROFILE, headers=WRONG_PIN).status_code == 401
+    assert profile(client) == original
+
+
+def test_new_shop_can_set_its_name_after_reset(client):
+    from app import database
+
+    assert client.post("/api/settings/reset-demo", headers=PIN).status_code == 200
+    saved = client.put("/api/settings/profile", json=NEW_PROFILE, headers=PIN)
+    assert saved.status_code == 200 and saved.json() == NEW_PROFILE
+    database.initialize_db()  # a restart keeps the new names
+    assert profile(client) == ("Sharma General Store", "Meena Sharma")
+
+    client.post("/api/customers", json={"name": "Asha", "phone": "9000012345"})
+    offer = offer_links_for(client, template="weekend")["recipients"][0]["message"]
+    draft = process(client, "Asha ko 500 rupaye udhaar")
+    commit_key(client, draft["idempotency_key"])
+    asha = customer_by_name(client, "Asha")
+    reminder = client.get(f"/api/customers/{asha['id']}/reminder").json()["message"]
+    for message in (offer, reminder):
+        assert "Sharma General Store" in message and "Lakshmi Kirana" not in message
+
+
+def test_profile_names_are_flattened_to_one_line(client):
+    body = {"shop_name": "  Sharma\nGeneral\tStore  ", "owner_name": "मीना शर्मा"}
+    assert client.put("/api/settings/profile", json=body, headers=PIN).status_code == 200
+    assert profile(client) == ("Sharma General Store", "मीना शर्मा")
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"shop_name": "Only Shop"}, {"shop_name": "   ", "owner_name": "A"},
+    {"shop_name": "A", "owner_name": "\u0007"}, {"shop_name": "x" * 61, "owner_name": "A"},
+    {**NEW_PROFILE, "pin_hash": "x"},
+])
+def test_profile_validation(client, body):
+    original = profile(client)
+    assert client.put("/api/settings/profile", json=body, headers=PIN).status_code == 422
+    assert profile(client) == original

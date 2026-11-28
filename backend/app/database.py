@@ -56,6 +56,9 @@ CREATE TABLE IF NOT EXISTS items (
     unit TEXT NOT NULL CHECK (unit IN ('kg', 'l', 'pc')),
     unit_price_paise INTEGER CHECK (unit_price_paise IS NULL OR unit_price_paise > 0),
     cost_price_paise INTEGER CHECK (cost_price_paise IS NULL OR cost_price_paise >= 0),
+    stock_milli INTEGER CHECK (stock_milli IS NULL OR stock_milli >= 0),  -- NULL = untracked
+    low_stock_threshold_milli INTEGER DEFAULT 5000,
+    stock_epoch INTEGER NOT NULL DEFAULT 0,
     UNIQUE (shop_id, name)
 );
 
@@ -110,6 +113,8 @@ CREATE TABLE IF NOT EXISTS {name} (
     description TEXT NOT NULL DEFAULT '',
     reversal_of_id INTEGER UNIQUE REFERENCES ledger_entries(id),
     created_at TEXT NOT NULL,
+    stock_deducted_milli INTEGER,  -- what this sale actually took off the shelf
+    stock_epoch INTEGER,
     CHECK (
         (entry_type = 'credit_sale' AND amount_paise > 0 AND reversal_of_id IS NULL
             AND customer_id IS NOT NULL)
@@ -137,6 +142,11 @@ _ADDED_COLUMNS = (
     ("shops", "preferred_language",
      "TEXT NOT NULL DEFAULT 'auto' CHECK (preferred_language IN ('auto', 'en-IN', 'hi-IN', 'ta-IN'))"),
     ("daily_summaries", "cash_sales_paise", "INTEGER NOT NULL DEFAULT 0"),
+    ("items", "stock_milli", "INTEGER CHECK (stock_milli IS NULL OR stock_milli >= 0)"),
+    ("items", "low_stock_threshold_milli", "INTEGER DEFAULT 5000"),
+    ("items", "stock_epoch", "INTEGER NOT NULL DEFAULT 0"),
+    ("ledger_entries", "stock_deducted_milli", "INTEGER"),
+    ("ledger_entries", "stock_epoch", "INTEGER"),
 )
 
 

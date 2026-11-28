@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import { api, errorText } from "../api.js";
+import DemoNotice from "./DemoNotice.jsx";
 import Icon from "./Icon.jsx";
 import Sheet from "./Sheet.jsx";
 
 /** WhatsApp reminder preview + "Mark Sent". Shared by the Customers tab and the voice flow. */
-export default function ReminderSheet({ customer, notify, onClose, onSent }) {
+export default function ReminderSheet({ customer, demo, notify, onClose, onSent }) {
   const [data, setData] = useState(null);
   useEffect(() => {
     api(`/api/customers/${customer.id}/reminder`).then(setData).catch((e) => {
@@ -34,6 +35,7 @@ export default function ReminderSheet({ customer, notify, onClose, onSent }) {
             <p>{data.message}</p>
           </div>
           <code className="wa-link">{data.wa_link.split("?")[0]}</code>
+          <DemoNotice demo={demo} phones={[customer.phone]} />
           <div className="actions">
             <a className="btn whatsapp" href={data.wa_link} target="_blank" rel="noopener noreferrer">
               <Icon name="whatsapp" size={18} /> WhatsApp kholein

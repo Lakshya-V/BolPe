@@ -151,7 +151,10 @@ export default function VoiceFlow({
 
   // A sendable reminder (direct, or after disambiguation) opens the WhatsApp preview.
   if (result.intent === "send_reminder" && result.status === "answer" && result.reminder?.wa_link) {
-    return <ReminderSheet customer={result.customer} notify={notify} onClose={onClose} onSent={onReminderSent} />;
+    return (
+      <ReminderSheet customer={result.customer} demo={!live} notify={notify} onClose={onClose}
+        onSent={onReminderSent} />
+    );
   }
 
   switch (result.status) {

@@ -1,17 +1,9 @@
 import { useEffect, useState } from "react";
 import { api, errorText } from "../api.js";
-import { rupees, rupeesToPaise } from "../format.js";
+import { quantityToMilli, rupees, rupeesToPaise } from "../format.js";
 import Sheet from "./Sheet.jsx";
 
 const UNIT_LABEL = { kg: "kg", l: "litre", pc: "pc" };
-
-/** "2", "0.25" -> thousandths as an integer, without floating-point maths. */
-function toMilli(text) {
-  const match = /^(\d{1,4})(?:\.(\d{1,3}))?$/.exec(text.trim());
-  if (!match) return null;
-  const milli = Number(match[1]) * 1000 + Number((match[2] || "").padEnd(3, "0"));
-  return milli > 0 && milli <= 1_000_000 ? milli : null;
-}
 
 /** Tap fallback for a cash sale; builds a draft that goes through the normal confirm pop-up. */
 export default function CashSaleSheet({ notify, onDraft, onClose }) {
@@ -31,7 +23,7 @@ export default function CashSaleSheet({ notify, onDraft, onClose }) {
     const body = {};
     if (item) body.item_id = item.id;
     if (item && qty.trim()) {
-      body.quantity_milli = toMilli(qty);
+      body.quantity_milli = quantityToMilli(qty);
       if (!body.quantity_milli) return notify("Sahi quantity daaliye, jaise 2 ya 0.5", "warn");
     }
     if (amount.trim()) {

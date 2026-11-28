@@ -283,7 +283,8 @@ input:focus, select:focus { border-color: var(--green); outline: none; box-shado
 /* ---------- Customers ---------- */
 .search { display: flex; align-items: center; gap: 8px; background: var(--cream); border: 1px solid var(--border); border-radius: 12px; padding-left: 12px; color: var(--muted); }
 .search input { border: 0; background: transparent; box-shadow: none; padding-left: 0; }
-.toggle { display: flex; align-items: center; gap: 12px; margin: 12px 0; cursor: pointer; }
+/* position: relative keeps the hidden checkbox inside the switch; otherwise focusing it scrolls the whole app away */
+.toggle { position: relative; display: flex; align-items: center; gap: 12px; margin: 12px 0; cursor: pointer; }
 .toggle input { position: absolute; opacity: 0; width: 1px; height: 1px; }
 .toggle .switch { flex: none; width: 46px; height: 28px; border-radius: 14px; background: var(--border); position: relative; transition: background 0.15s; }
 .toggle .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: var(--cream); transition: transform 0.15s; }
@@ -386,3 +387,31 @@ input:focus, select:focus { border-color: var(--green); outline: none; box-shado
 .seg-wide button { flex: 1; min-height: 40px; font-size: 0.9rem; }
 .voice-language { margin-bottom: 8px; }
 .total-card strong { display: block; font-size: 1.8rem; color: var(--green); margin-bottom: 8px; }
+
+/* ---------- Stock, offers, fresh shop ---------- */
+.rates summary .chip { margin-left: 8px; }
+.stock-row { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.toggle.compact { margin: 0; gap: 8px; font-size: 0.82rem; font-weight: 600; }
+.toggle.compact > span:last-child { color: var(--ink); font-size: 0.82rem; }
+.rates .toggle.compact { flex-direction: row; }
+.stock-badges { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.stock-add { grid-column: 1 / -1; display: flex; gap: 8px; }
+.stock-add input { flex: 1; }
+.offer-card { padding: 14px; }
+.offer-templates { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.offer-templates button {
+  min-height: 44px; padding: 6px; font-size: 0.76rem; font-weight: 600; line-height: 1.2; cursor: pointer;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--paper);
+}
+.offer-templates button.on { background: var(--green); border-color: var(--green); color: var(--cream); }
+.offer-form { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.offer-preview { margin: 10px 0 4px; padding: 10px 12px; border-radius: 12px 12px 12px 2px; background: #DCF8C6; color: #1F2A1A; font-size: 0.85rem; }
+.offer-list { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow-y: auto; }
+.offer-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; border-top: 1px solid var(--border); }
+.offer-list li > span { display: flex; flex-direction: column; min-width: 0; }
+.offer-list small { color: var(--muted); font-size: 0.72rem; }
+.demo-notice { margin: 10px 0 0; font-size: 0.74rem; color: var(--muted); text-align: center; border: 1px dashed var(--border); border-radius: 8px; padding: 4px 8px; }
+.demo-notice.real { color: var(--crimson); border-color: var(--crimson); background: var(--crimson-soft); font-weight: 600; }
+.danger-zone { border-color: #E8B4AE; }
+.profile-form { margin-bottom: 12px; }
+.actions .btn.danger { margin-top: 0; }

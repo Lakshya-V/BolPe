@@ -1,12 +1,16 @@
 import { useEffect, useState } from "react";
 import { api, errorText } from "../api.js";
 import Icon from "../components/Icon.jsx";
+import ItemRates from "../components/ItemRates.jsx";
+import OfferCard from "../components/OfferCard.jsx";
 import ReminderSheet from "../components/ReminderSheet.jsx";
 import Sheet from "../components/Sheet.jsx";
-import { daysSince, paiseToInput, quantity, rupees, rupeesToPaise, timeAgo, validMobile } from "../format.js";
+import { daysSince, quantity, rupees, timeAgo, validMobile } from "../format.js";
 import { listenOnce, recognitionSupported } from "../voice.js";
 
-export default function Customers({ refreshKey, refresh, notify }) {
+export default function Customers({
+  health, settings, refreshKey, refresh, notify, offerRequest, onOfferHandled,
+}) {
   const [query, setQuery] = useState("");
   const [customers, setCustomers] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -37,6 +41,9 @@ export default function Customers({ refreshKey, refresh, notify }) {
         <h1>Customers</h1>
         <p className="muted">{customers.length} log khate mein</p>
       </header>
+
+      <OfferCard language={settings?.preferred_language === "en-IN" ? "en-IN" : "hi-IN"} notify={notify}
+        request={offerRequest} onRequestHandled={onOfferHandled} />
 
       <label className="search">
         <Icon name="search" size={18} />
@@ -93,10 +100,10 @@ export default function Customers({ refreshKey, refresh, notify }) {
         ))}
       </ul>
 
-      <ItemRates notify={notify} />
+      <ItemRates notify={notify} refreshKey={refreshKey} />
 
       {reminderFor && (
-        <ReminderSheet customer={reminderFor} notify={notify}
+        <ReminderSheet customer={reminderFor} notify={notify} demo={Boolean(health?.mock_mode)}
           onClose={() => setReminderFor(null)} onSent={() => { setReminderFor(null); refresh(); }} />
       )}
       {phoneFor && (
@@ -205,62 +212,3 @@ function HistorySheet({ customer, notify, onClose }) {
   );
 }
 
-const UNIT_LABEL = { kg: "kg", l: "litre", pc: "pc" };
-
-function ItemRates({ notify }) {
-  const [items, setItems] = useState([]);
-  const [drafts, setDrafts] = useState({});
-
-  useEffect(() => {
-    api("/api/items").then((rows) => {
-      setItems(rows);
-      setDrafts(Object.fromEntries(rows.map((i) => [i.id, {
-        price: paiseToInput(i.unit_price_paise), cost: paiseToInput(i.cost_price_paise),
-      }])));
-    }).catch(() => {});
-  }, []);
-
-  async function save(item) {
-    const draft = drafts[item.id];
-    const price = draft.price.trim() ? rupeesToPaise(draft.price) : null;
-    const cost = draft.cost.trim() ? rupeesToPaise(draft.cost) : null;
-    if ((draft.price.trim() && !price) || (draft.cost.trim() && !cost)) {
-      return notify("Sahi rate daaliye, jaise 45 ya 45.50", "warn");
-    }
-    try {
-      const updated = await api(`/api/items/${item.id}`, {
-        method: "PATCH", body: { unit_price_paise: price, cost_price_paise: cost },
-      });
-      setItems((list) => list.map((i) => (i.id === item.id ? updated : i)));
-      notify(`${item.name} ka rate save ho gaya`);
-    } catch (e) {
-      notify(errorText(e), "error");
-    }
-  }
-
-  const setDraft = (id, field, value) => setDrafts((d) => ({ ...d, [id]: { ...d[id], [field]: value } }));
-
-  return (
-    <details className="card rates">
-      <summary>Item Rates <small>(optional — khaali chhodein to rate poochenge)</small></summary>
-      <ul>
-        {items.map((item) => (
-          <li key={item.id}>
-            <strong>{item.name} <small>/ {UNIT_LABEL[item.unit]}</small></strong>
-            <label>
-              <span>Rate ₹</span>
-              <input inputMode="decimal" value={drafts[item.id]?.price ?? ""} placeholder="—"
-                onChange={(e) => setDraft(item.id, "price", e.target.value)} />
-            </label>
-            <label>
-              <span>Cost ₹</span>
-              <input inputMode="decimal" value={drafts[item.id]?.cost ?? ""} placeholder="—"
-                onChange={(e) => setDraft(item.id, "cost", e.target.value)} />
-            </label>
-            <button type="button" className="btn small outline" onClick={() => save(item)}>Save</button>
-          </li>
-        ))}
-      </ul>
-    </details>
-  );
-}

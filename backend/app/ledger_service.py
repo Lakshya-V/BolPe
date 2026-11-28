@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 from fastapi import HTTPException
 
-from app import ledger_store, limits, metrics, timeutil, voice_commands, voice_pipeline
+from app import ledger_store, limits, metrics, stock, timeutil, voice_commands, voice_pipeline
 from app.database import write_tx
 from app.money import UNIT_LABEL, format_qty, format_rupees, line_amount
 
@@ -119,6 +119,10 @@ def _interpret(conn: sqlite3.Connection, shop_id: int, text: str, confidence: fl
     intent = parsed.intent
     if intent in voice_pipeline.COMMAND_INTENTS:
         return _command_answer(conn, shop_id, intent, parsed.command or {}, response)
+    if intent in voice_pipeline.STOCK_INTENTS:
+        return _stock_answer(conn, shop_id, intent, parsed.command or {}, response)
+    if intent == "broadcast_offer":
+        return _offer_answer(conn, shop_id, parsed.command or {}, detected, response)
 
     if intent in voice_pipeline.LEDGER_INTENTS:
         draft = {
@@ -205,6 +209,10 @@ def _empty_response(intent: str, confidence: float) -> dict:
         "navigate_to": None,
         "settings_update": None,
         "export_csv": False,
+        "stock_updates": [],
+        "low_stock": [],
+        "offer": None,
+        "speech_en": None,
         "reply_language": None,
         "voice_gender": None,
         "speech_text": None,
@@ -226,6 +234,70 @@ def _command_answer(conn: sqlite3.Connection, shop_id: int, intent: str, payload
         response.update(export_csv=True, prompt="CSV download ke liye PIN daaliye")
     else:
         response["prompt"] = "PIN voice se nahi badal sakte. Settings mein jaakar badlein."
+    return response
+
+
+_STOCK_HELP = ("Stock ke liye boliye: '20 kilo cheeni stock mein add karo' ya "
+               "'Atta ka stock 30 kilo set karo'")
+
+
+def _stock_answer(conn: sqlite3.Connection, shop_id: int, intent: str, payload: dict, response: dict) -> dict:
+    """Shelf changes apply at once (no money moves); the reply reads back old and new counts."""
+    if intent == "stock_unclear":
+        response.update(status="unknown", prompt=_STOCK_HELP,
+                        speech_en="Please say, for example, add 20 kilo sugar stock, or set atta stock to 30 kilo.")
+        return response
+    if intent == "low_stock_query":
+        low = stock.low_stock_items(conn, shop_id)
+        tracked = any(i["is_tracked"] for i in stock.list_items(conn, shop_id))
+        if low:
+            listing = ", ".join(f"{i['name']} {stock.quantity_text(i['stock_milli'], i['unit'])}" for i in low)
+            answer, english = f"Kam stock: {listing}. Mangwa lijiye.", f"Low stock: {listing}."
+        elif tracked:
+            answer, english = "Tracked items mein koi kam stock nahi hai.", "No tracked item is low on stock."
+        else:
+            answer, english = "Abhi kisi item ka stock track nahi ho raha.", "No item has stock tracking on yet."
+        response.update(status="answer", answer=answer, prompt=answer, speech_en=english, low_stock=low)
+        return response
+
+    updates, hindi, english = [], [], []
+    with write_tx(conn):
+        for change in payload["items"]:
+            before = stock.get_item(conn, shop_id, change["item_id"])
+            if intent == "stock_add":
+                stock.add_stock(conn, shop_id, change["item_id"], change["quantity_milli"])
+            else:
+                stock.set_stock(conn, shop_id, change["item_id"], change.get("quantity_milli"))
+            after = stock.get_item(conn, shop_id, change["item_id"])
+            name, unit = after["name"], after["unit"]
+            updates.append({"item_id": after["id"], "name": name, "unit": unit,
+                            "before_milli": before["stock_milli"], "after_milli": after["stock_milli"],
+                            "is_low_stock": after["is_low_stock"]})
+            if after["stock_milli"] is None:
+                hindi.append(f"{name} ka stock tracking band kar diya.")
+                english.append(f"Stopped tracking {name} stock.")
+                continue
+            now_text = stock.quantity_text(after["stock_milli"], unit)
+            if before["stock_milli"] is None:
+                hindi.append(f"{name} ka stock {now_text} (tracking shuru).")
+                english.append(f"{name} stock is {now_text}. Tracking is on.")
+            else:
+                was = stock.quantity_text(before["stock_milli"], unit)
+                hindi.append(f"{name} ka stock {was} se {now_text} ho gaya.")
+                english.append(f"{name} stock changed from {was} to {now_text}.")
+    answer = " ".join(hindi)
+    response.update(status="answer", answer=answer, prompt=answer, speech_en=" ".join(english),
+                    stock_updates=updates)
+    return response
+
+
+def _offer_answer(conn: sqlite3.Connection, shop_id: int, offer: dict, detected: str, response: dict) -> dict:
+    """Voice only prepares the offer; the shopkeeper sends each WhatsApp message by hand."""
+    preferred = voice_preferences(conn, shop_id)["preferred_language"]
+    language = "en-IN" if (detected if preferred == "auto" else preferred) == "en-IN" else "hi-IN"
+    response.update(status="action", offer={**offer, "language": language},
+                    prompt="Offer ke links tayyar kar rahe hain. Har customer ko Send dabakar bhejiye.",
+                    speech_en="Preparing your offer links. Tap send for each customer.")
     return response
 
 
@@ -604,6 +676,28 @@ def _group_result(conn: sqlite3.Connection, shop_id: int, group_id: str, replaye
         "balance_paise": customer["balance_paise"] if customer else None,
         "undo_expires_at": timeutil.to_iso(committed_at + timedelta(seconds=limits.UNDO_WINDOW_SECONDS)),
     }
+
+
+# ---------------------------------------------------------------- fresh shop reset
+
+def reset_shop_data(conn: sqlite3.Connection, shop_id: int) -> dict:
+    """Empty the shop for a new owner. Irreversible; the caller must have verified the PIN.
+
+    This deliberately hard-deletes customers together with all of their ledger history.
+    Item names and rates, the shop name and the PIN are kept. Demo stock counts and the
+    demo UPI ID are cleared so a new shop never shows demo stock or collects to a demo payee.
+    """
+    with write_tx(conn):
+        removed = {
+            table: conn.execute(f"DELETE FROM {table} WHERE shop_id = ?", (shop_id,)).rowcount
+            # fixed table names, in foreign-key order
+            for table in ("pending_entries", "ledger_entries", "item_stats", "daily_summaries", "customers")
+        }
+        conn.execute("UPDATE items SET stock_milli = NULL, stock_epoch = stock_epoch + 1 WHERE shop_id = ?",
+                     (shop_id,))
+        conn.execute("UPDATE shops SET upi_id = NULL WHERE id = ?", (shop_id,))
+    return {"ok": True, "removed": {"customers": removed["customers"],
+                                    "ledger_entries": removed["ledger_entries"]}}
 
 
 # ---------------------------------------------------------------- privacy

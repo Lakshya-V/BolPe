@@ -8,7 +8,7 @@ from app import database, ledger_service, metrics, voice_pipeline
 from app.auth import current_shop_id, hash_pin, require_shop_pin
 from app.limits import DEMO_BADGE
 from app.money import rupees_plain
-from app.schemas import PinChange, UpiUpdate, VoiceSettings
+from app.schemas import PinChange, ProfileUpdate, UpiUpdate, VoiceSettings
 
 router = APIRouter(tags=["settings"])
 
@@ -31,6 +31,13 @@ def update_voice(body: VoiceSettings, shop_id: int = Depends(current_shop_id)) -
         return ledger_service.update_voice_settings(conn, shop_id, body.model_dump(exclude_none=True))
 
 
+@router.post("/api/settings/reset-demo")
+def reset_demo(shop_id: int = Depends(require_shop_pin)) -> dict:
+    """Irreversibly delete customers, ledger and rollups so a new shop can start empty."""
+    with database.connect() as conn:
+        return ledger_service.reset_shop_data(conn, shop_id)
+
+
 @router.post("/api/settings/verify-pin")
 def verify_pin(_shop_id: int = Depends(require_shop_pin)) -> dict:
     return {"ok": True}
@@ -44,6 +51,14 @@ def change_pin(body: PinChange, shop_id: int = Depends(require_shop_pin)) -> dic
             (hash_pin(body.new_pin), shop_id),
         )
     return {"ok": True}
+
+
+@router.put("/api/settings/profile")
+def update_profile(body: ProfileUpdate, shop_id: int = Depends(require_shop_pin)) -> dict:
+    with database.connect() as conn, database.write_tx(conn):
+        conn.execute("UPDATE shops SET name = ?, owner_name = ? WHERE id = ?",
+                     (body.shop_name, body.owner_name, shop_id))
+    return {"shop_name": body.shop_name, "owner_name": body.owner_name}
 
 
 @router.put("/api/settings/upi")

@@ -19,13 +19,18 @@ const UPI_PATTERN = /^[A-Za-z0-9._-]{2,256}@[A-Za-z]{2,64}$/;
 
 export default function Settings({ settings, health, refresh, notify, withPin, forgetPin }) {
   const [upi, setUpi] = useState("");
+  const [shopName, setShopName] = useState("");
+  const [ownerName, setOwnerName] = useState("");
   const [qr, setQr] = useState(null);
   const [changingPin, setChangingPin] = useState(null); // holds the verified current PIN
   const [customers, setCustomers] = useState([]);
   const [deleteId, setDeleteId] = useState("");
   const [ackBalance, setAckBalance] = useState(false);
+  const [resetOpen, setResetOpen] = useState(false);
 
   useEffect(() => setUpi(settings?.upi_id ?? ""), [settings?.upi_id]);
+  useEffect(() => setShopName(settings?.shop_name ?? ""), [settings?.shop_name]);
+  useEffect(() => setOwnerName(settings?.owner_name ?? ""), [settings?.owner_name]);
   useEffect(() => {
     api("/api/customers").then(setCustomers).catch(() => {});
   }, [settings]);
@@ -59,6 +64,21 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
     }, "UPI ID save ho gaya");
   };
 
+  const profileUnchanged = shopName.trim() === (settings?.shop_name ?? "")
+    && ownerName.trim() === (settings?.owner_name ?? "");
+
+  const saveProfile = (event) => {
+    event.preventDefault();
+    if (!shopName.trim() || !ownerName.trim()) return notify("Dukaan aur maalik ka naam daaliye", "warn");
+    return guarded("Dukaan ka naam badalne ke liye PIN daaliye", async (pin) => {
+      await api("/api/settings/profile", {
+        method: "PUT", pin, body: { shop_name: shopName.trim(), owner_name: ownerName.trim() },
+      });
+      refresh();
+      return true;
+    }, "Dukaan ki jaankari save ho gayi");
+  };
+
   const startPinChange = () =>
     guarded("PIN badalne ke liye purana PIN daaliye", async (pin) => {
       setChangingPin(pin);
@@ -66,6 +86,17 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
     });
 
   const downloadCsv = () => guarded("CSV backup ke liye PIN daaliye", exportCsv, "CSV backup download ho gaya");
+
+  async function resetShop() {
+    setResetOpen(false);
+    forgetPin(); // wiping the shop always asks for the PIN again
+    await guarded("Dukaan ka poora data mitane ke liye PIN daaliye", async (pin) => {
+      await api("/api/settings/reset-demo", { method: "POST", pin });
+      setDeleteId("");
+      refresh();
+      return true;
+    }, "Nayi khaali dukaan tayyar hai");
+  }
 
   async function saveVoice(change) {
     try {
@@ -101,9 +132,20 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
 
       <section className="card">
         <h2>Dukaan</h2>
+        <form className="form profile-form" onSubmit={saveProfile}>
+          <label className="field">
+            <span>Dukaan ka naam</span>
+            <input value={shopName} maxLength={60} onChange={(e) => setShopName(e.target.value)} />
+          </label>
+          <label className="field">
+            <span>Maalik ka naam</span>
+            <input value={ownerName} maxLength={60} onChange={(e) => setOwnerName(e.target.value)} />
+          </label>
+          <button type="submit" className="btn primary" disabled={!settings || profileUnchanged}>
+            Naam save karein
+          </button>
+        </form>
         <dl className="kv">
-          <dt>Naam</dt><dd>{settings?.shop_name}</dd>
-          <dt>Maalik</dt><dd>{settings?.owner_name}</dd>
           <dt>Voice</dt><dd>{health?.mock_mode ? "Demo Voice Mode (No API Key Required)" : "Sarvam live"}</dd>
         </dl>
       </section>
@@ -140,7 +182,7 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
             <Icon name="lock" size={16} /> PIN badlein
           </button>
         </div>
-        <p className="muted small">Export, UPI badalna aur customer hatana PIN ke bina nahi hoga.</p>
+        <p className="muted small">Export, dukaan ka naam ya UPI badalna aur customer hatana PIN ke bina nahi hoga.</p>
       </section>
 
       <section className="card">
@@ -188,6 +230,33 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
           <Icon name="download" size={18} /> CSV backup download
         </button>
       </section>
+
+      <section className="card danger-zone">
+        <h2>Nayi dukaan shuru karein</h2>
+        <p className="muted small">Demo data hata kar khaali khata. Yeh wapas nahi ho sakta.</p>
+        <button type="button" className="btn danger wide" onClick={() => setResetOpen(true)}>
+          Fresh Shop Reset
+        </button>
+      </section>
+
+      {resetOpen && (
+        <Sheet title="Sab kuch mitayein?" onClose={() => setResetOpen(false)}>
+          <p className="warn-box" role="alert">
+            Saare customers, poora ledger aur sales ka hisaab hamesha ke liye mit jayega.
+            Stock tracking aur UPI ID bhi hat jayenge.
+          </p>
+          <p className="muted small">
+            Item, rate, dukaan ka naam (baad mein badal sakte hain) aur PIN rahenge. Zaroorat ho to pehle CSV backup lijiye.
+          </p>
+          <button type="button" className="btn outline wide" onClick={downloadCsv}>
+            <Icon name="download" size={18} /> Pehle CSV backup
+          </button>
+          <div className="actions">
+            <button type="button" className="btn ghost" onClick={() => setResetOpen(false)}>Cancel</button>
+            <button type="button" className="btn danger reset-confirm" onClick={resetShop}>Haan, sab mitayein</button>
+          </div>
+        </Sheet>
+      )}
 
       {changingPin && (
         <ChangePinSheet currentPin={changingPin} notify={notify}

@@ -4,7 +4,7 @@ import sqlite3
 import uuid
 from datetime import datetime
 
-from app import timeutil
+from app import limits, timeutil
 
 
 def insert_group(
@@ -23,11 +23,13 @@ def insert_group(
     day = timeutil.ist_day(created_at)
     total = 0
     for line in lines:
+        deducted, epoch = _deduct_stock(connection, shop_id, line)
         connection.execute(
             """INSERT INTO ledger_entries
                (shop_id, customer_id, group_id, entry_type, amount_paise, item_id,
-                quantity_milli, estimated_cost_paise, description, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                quantity_milli, estimated_cost_paise, description, created_at,
+                stock_deducted_milli, stock_epoch)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 shop_id,
                 customer_id,
@@ -39,6 +41,8 @@ def insert_group(
                 line.get("estimated_cost_paise"),
                 line.get("description", ""),
                 created,
+                deducted,
+                epoch,
             ),
         )
         total += line["amount_paise"]
@@ -54,7 +58,7 @@ def reverse_group(
     """Append compensating reversal rows for every row in group_id. Returns (new group, customer)."""
     rows = connection.execute(
         """SELECT id, customer_id, entry_type, amount_paise, item_id, quantity_milli,
-                  estimated_cost_paise, description, created_at
+                  estimated_cost_paise, description, created_at, stock_deducted_milli, stock_epoch
            FROM ledger_entries WHERE shop_id = ? AND group_id = ? ORDER BY id""",
         (shop_id, group_id),
     ).fetchall()
@@ -82,11 +86,39 @@ def reverse_group(
             ),
         )
         total -= row["amount_paise"]
+        _restore_stock(connection, shop_id, row)
         # Net the stats out on the original entry's day.
         _apply_stats(connection, shop_id, timeutil.ist_day(timeutil.parse_iso(row["created_at"])), dict(row), sign=-1)
     if customer_id is not None:
         _bump_balance(connection, shop_id, customer_id, total, created)
     return reversal_group, customer_id
+
+
+def _deduct_stock(connection: sqlite3.Connection, shop_id: int, line: dict) -> tuple[int | None, int | None]:
+    """Take a sale off the shelf for tracked items, never below zero."""
+    if (line["entry_type"] not in ("credit_sale", "cash_sale")
+            or line.get("item_id") is None or not line.get("quantity_milli")):
+        return None, None
+    item = connection.execute(
+        "SELECT stock_milli, stock_epoch FROM items WHERE id = ? AND shop_id = ?",
+        (line["item_id"], shop_id)).fetchone()
+    if item is None or item["stock_milli"] is None:  # untracked
+        return None, None
+    deducted = min(item["stock_milli"], line["quantity_milli"])
+    connection.execute(
+        "UPDATE items SET stock_milli = stock_milli - ? WHERE id = ? AND shop_id = ?",
+        (deducted, line["item_id"], shop_id))
+    return deducted, item["stock_epoch"]
+
+
+def _restore_stock(connection: sqlite3.Connection, shop_id: int, row: sqlite3.Row) -> None:
+    """Give back exactly what was deducted, unless the count was reset or untracked since."""
+    if not row["stock_deducted_milli"]:
+        return
+    connection.execute(
+        """UPDATE items SET stock_milli = MIN(stock_milli + ?, ?)
+           WHERE id = ? AND shop_id = ? AND stock_milli IS NOT NULL AND stock_epoch = ?""",
+        (row["stock_deducted_milli"], limits.MAX_STOCK_MILLI, row["item_id"], shop_id, row["stock_epoch"]))
 
 
 def balance_mismatches(connection: sqlite3.Connection, shop_id: int) -> list[sqlite3.Row]:

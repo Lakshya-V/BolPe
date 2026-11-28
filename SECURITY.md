@@ -27,10 +27,12 @@ Every rule here is mandatory.
 - Lock out for 60 seconds after 5 failed attempts.
 - Verify the `X-Shop-Pin` header server-side on every protected endpoint:
   - PIN change
+  - shop profile update (shop and owner name, `PUT /api/settings/profile`)
   - UPI ID update
   - customer anonymize / delete
   - CSV export
   - `/api/metrics`
+  - Fresh Shop Reset (`POST /api/settings/reset-demo`; see the retention exception in section 5)
 - Mask the PIN as `••••` in the UI.
 
 ## 5. Soft-delete / anonymize customers
@@ -38,6 +40,13 @@ Every rule here is mandatory.
 - Never hard-delete a customer with ledger history; foreign keys must remain intact.
 - Instead, set the name to "Deleted Customer", set `phone = null`, and set `is_deleted = 1`.
 - Warn if `balance_paise != 0`.
+
+**Only exception: Fresh Shop Reset** (`POST /api/settings/reset-demo`)
+
+- It permanently deletes all of the shop's customers together with all of their ledger history, so foreign keys remain intact. It also deletes saved drafts and sales rollups.
+- It is for wiping demo/test data only. Never use it on real customer records. The server cannot tell demo data from real data, so this is a usage rule, not an automatic check.
+- It requires `X-Shop-Pin`, and the UI shows a warning and asks for the PIN again. It must never be triggered by voice.
+- No other path may hard-delete a customer with ledger history.
 
 ## 6. Multi-tenancy & SQLite hardening
 

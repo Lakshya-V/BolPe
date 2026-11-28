@@ -59,8 +59,76 @@ _CSV_WORDS = _CSV_ANCHORS | {"download", "karo", "kar", "do", "nikalo", "nikal",
 _PIN_CHANGE = {"change", "badlo", "badal", "badlna", "badaldo", "set", "naya", "new", "reset", "update",
                "rakho", "rakhna"}
 
+# ---------------------------------------------------------------- stock
+
+_LOW_WORDS = {"hone", "ho", "wala", "wale", "waala", "raha", "rahe", "rahi", "gaya", "gaye", "kya",
+              "kaunsa", "kaun", "kaunsi"}
+STOCK_ADD_VERBS = {"add", "jodo", "jod", "daalo", "dalo", "badhao", "aaya", "aayi", "aaye", "plus"}
+STOCK_SET_VERBS = {"set", "rakho", "rakh", "update"}
+_STOCK_STOP = {"band", "stop", "off", "disable"}
+
+
+def is_low_stock_question(tokens: list[str]) -> bool:
+    """'Kya khatam hone wala hai?', 'Low stock items dikhao'. Never matches speech with digits."""
+    present = set(tokens)
+    if any(t[:1].isdigit() for t in tokens):
+        return False
+    return bool(("stock" in present and present & {"low", "kam"})
+                or ("khatam" in present and present & _LOW_WORDS)
+                or {"running", "low"} <= present)
+
+
+def is_stop_tracking(present: set[str]) -> bool:
+    return bool("stock" in present and (present & _STOCK_STOP or ("tracking" in present and "hatao" in present)))
+
+
+# ---------------------------------------------------------------- offer broadcast
+
+_OFFER_WORDS = {"offer", "offers", "discount", "chhoot", "chhut"}
+_BROADCAST_VERBS = {"bhejo", "bhej", "bhejdo", "bhejiye", "banao", "bana", "banaiye", "send",
+                    "broadcast", "create", "make", "sabko", "sab", "sabhi", "everyone", "all"}
+_FESTIVALS = {
+    "diwali": "Diwali", "deepavali": "Diwali", "holi": "Holi", "eid": "Eid", "pongal": "Pongal",
+    "navratri": "Navratri", "dussehra": "Dussehra", "christmas": "Christmas", "onam": "Onam",
+    "rakhi": "Raksha Bandhan", "lohri": "Lohri",
+}
+_NEW_WORDS = {"naya", "nayi", "naye", "new"}
+_ARRIVAL_WORDS = {"aaya", "aayi", "aaye", "arrived", "stock", "aa"}
+_PERCENT = re.compile(r"(?<!\d)(\d{1,3})\s*(?:%|percent|per\s+cent|pratishat|fisadi|takka|प्रतिशत)")
+_NEW_ITEM = re.compile(
+    r"\b(?:naya|nayi|naye|new)\b\s+(.{1,60}?)\s+(?:aaya|aayi|aaye|aa\s+gaya|aa\s+gayi|aa\s+gaye|arrived|offer)\b")
+
+
+def detect_offer(tokens: list[str], normalized: str) -> dict | None:
+    """Offer parameters for broadcast speech such as 'Diwali 10% discount offer sabko bhejo'."""
+    present = set(tokens)
+    if not (present & _OFFER_WORDS and present & _BROADCAST_VERBS):
+        return None
+    if present & _NEW_WORDS and present & _ARRIVAL_WORDS:
+        template = "new_stock"
+    elif "weekend" in present:
+        template = "weekend"
+    else:
+        template = "festival"
+    percent = _PERCENT.search(normalized)
+    discount = int(percent.group(1)) if percent and 1 <= int(percent.group(1)) <= 90 else None
+    occasion = next((_FESTIVALS[t] for t in tokens if t in _FESTIVALS), None)
+    if "year" in present and present & _NEW_WORDS:
+        occasion = occasion or "New Year"
+    item = None
+    if template == "new_stock":
+        match = _NEW_ITEM.search(normalized)
+        if match:
+            words = [w for w in match.group(1).split() if w not in {"stock", "saman", "samaan", "maal", "item", ","}]
+            item = " ".join(w.capitalize() if w.isascii() else w for w in words)[:40] or None
+    return {"template": template, "occasion": occasion if template == "festival" else None,
+            "discount_percent": discount, "item_name": item}
+
+
 COMMAND_VOCAB = (set(_TABS) | _NAV_VERBS | set(_GENDERS) | set(_LANGUAGE_WORDS) | _VOICE_TRIGGERS
-                 | _CSV_WORDS | _PIN_CHANGE | {"pin"})
+                 | _CSV_WORDS | _PIN_CHANGE | _OFFER_WORDS | _BROADCAST_VERBS | set(_FESTIVALS)
+                 | STOCK_SET_VERBS | _STOCK_STOP | {"pin", "stock", "khatam", "tracking", "low", "kam",
+                                                    "weekend"})
 
 
 def detect_command(tokens: list[str]) -> tuple[str, dict] | None:
@@ -186,6 +254,9 @@ def _english_speech(result: dict) -> str | None:
         return "Enter your PIN to download the CSV."
     if intent == "pin_change_blocked":
         return "The PIN cannot be changed by voice. Please change it in Settings."
+    if intent in ("stock_add", "stock_set", "stock_untrack", "low_stock_query", "stock_unclear",
+                  "broadcast_offer"):
+        return result["speech_en"]
     if intent == "undo":
         return "Undoing the last entry." if result["undo_group_id"] else "There is no recent entry to undo."
     if intent in ("confirm", "cancel"):

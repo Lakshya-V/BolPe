@@ -32,10 +32,12 @@ RETRY_PROMPT = "Awaaz saaf nahi aayi, dobara boliye"
 CONFIRM_PROMPT = "Confirm karein?"
 LEDGER_INTENTS = frozenset({"credit_sale", "payment_received", "mixed_entry", "cash_sale"})
 COMMAND_INTENTS = frozenset({"navigate", "set_voice", "export_csv", "pin_change_blocked"})
+STOCK_INTENTS = frozenset({"stock_add", "stock_set", "stock_untrack", "low_stock_query", "stock_unclear"})
 INTENTS = (
     "credit_sale", "payment_received", "mixed_entry", "cash_sale", "balance_query", "summary_query",
     "send_reminder", "undo", "confirm", "cancel", "navigate", "set_voice", "export_csv",
-    "pin_change_blocked", "unknown",
+    "pin_change_blocked", "stock_add", "stock_set", "stock_untrack", "low_stock_query",
+    "stock_unclear", "broadcast_offer", "unknown",
 )
 # Female / male Sarvam speakers (valid for bulbul:v3)
 TTS_SPEAKERS = {"female": "priya", "male": "shubh"}
@@ -103,6 +105,12 @@ _NATIVE = {
     "हिन्दी": "hindi", "तमिल": "tamil", "सीएसवी": "csv", "एक्सपोर्ट": "export", "पिन": "pin",
     "बदलो": "badlo", "यस": "yes", "येस": "yes", "ओके": "ok", "कैंसल": "cancel", "कैंसिल": "cancel",
     "मत": "mat", "जी": "ji",
+    # Stock and offers
+    "चावल": "chawal", "அரிசி": "arisi", "स्टॉक": "stock", "स्टाक": "stock", "ஸ்டாக்": "stock",
+    "खत्म": "khatam", "ख़त्म": "khatam", "खतम": "khatam", "होने": "hone", "क्या": "kya",
+    "जोड़ो": "jodo", "ऑफर": "offer", "ऑफ़र": "offer", "छूट": "chhoot", "सबको": "sabko",
+    "बनाओ": "banao", "दिवाली": "diwali", "दीवाली": "diwali", "होली": "holi", "प्रतिशत": "percent",
+    "सेट": "set", "ऐड": "add", "एड": "add",
 }
 _LEXICON = {unicodedata.normalize("NFC", k): v for k, v in _NATIVE.items()}
 _STEMS = sorted((k for k in _LEXICON if len(k) >= 3), key=len, reverse=True)
@@ -574,11 +582,53 @@ def parse_utterance(text: str, customers: list[dict], items: list[dict], confide
     final = _finalize(lines, items_by_id, default_money)
     intent = _classify(tokens, final, any_numeric)
     customer_ids = _match_customers(tokens, house_hits, tag_hits, customers)
+    if not customer_ids and not present & (_UDHAAR | (_PAYMENT_CUES - {"mila"}) | _GIVE):
+        offer = voice_commands.detect_offer(tokens, normalized)
+        if offer:
+            return ParseResult("broadcast_offer", confidence, command=offer)
+        stock_result = _parse_stock(tokens, final, any_numeric, alias_map, confidence)
+        if stock_result:
+            return stock_result
     if final and _is_cash_sale(present, bool(customer_ids)):
         return ParseResult("cash_sale", confidence, _as_cash_lines(final))
     new_name = None if customer_ids else _name_candidate(tokens, alias_map)
     focus = summary_focus(tokens) if intent == "summary_query" else None
     return ParseResult(intent, confidence, final, customer_ids, new_name, focus)
+
+
+def _parse_stock(tokens: list[str], lines: list[dict], any_numeric: bool, alias_map: dict[str, int],
+                 confidence: float) -> ParseResult | None:
+    """Shelf commands. Returns None for speech that is not about stock."""
+    present = set(tokens)
+    if voice_commands.is_low_stock_question(tokens):
+        return ParseResult("low_stock_query", confidence)
+    if "stock" not in present or present & (_CURRENCY | _CASH | _SOLD):
+        return None
+    mentioned = list(dict.fromkeys(alias_map[t] for t in tokens if t in alias_map))
+    if mentioned and voice_commands.is_stop_tracking(present):
+        return ParseResult("stock_untrack", confidence, command={"items": [{"item_id": i} for i in mentioned]})
+    adding = bool(present & voice_commands.STOCK_ADD_VERBS)
+    setting = bool(present & voice_commands.STOCK_SET_VERBS)
+    if not mentioned:  # "stock add karo 20 kilo": which item?
+        return ParseResult("stock_unclear", confidence) if any_numeric and (adding or setting) else None
+    if present & {"ko", "ne"} and not (adding or setting):
+        return None
+    if not (any_numeric or adding or setting):
+        return None  # e.g. "cheeni ka stock check" stays a business question
+    quantities = []
+    for line in lines:
+        if line["item_id"] is None:
+            break
+        # A bare number for an item without a saved rate was read as rupees; here it is a quantity.
+        # 5 "rupees" is 500 paise and means 5 units = 5000 thousandths.
+        milli = line["quantity_milli"] or (line["amount_paise"] or 0) * 10
+        quantities.append({"item_id": line["item_id"], "quantity_milli": milli})
+    complete = (len(quantities) == len(lines) and quantities
+                and sorted(q["item_id"] for q in quantities) == sorted(mentioned)
+                and all(0 < q["quantity_milli"] <= limits.MAX_STOCK_MILLI for q in quantities))
+    if not complete or adding == setting:  # unclear amount, or neither / both "add" and "set"
+        return ParseResult("stock_unclear", confidence)
+    return ParseResult("stock_add" if adding else "stock_set", confidence, command={"items": quantities})
 
 
 def _is_cash_sale(present: set[str], customer_matched: bool) -> bool:

@@ -9,7 +9,8 @@ description: Voice pipeline conventions. Read before editing STT, TTS, LLM extra
 
 - Read `SARVAM_STT_MODEL`, `SARVAM_TTS_MODEL`, `LLM_PROVIDER`, and `LLM_MODEL` from env vars. Do not hardcode model IDs.
 - Enforce a 15-second maximum recording duration on both frontend and backend.
-- Enforce a 2.5-second upstream API timeout, with graceful fallback to browser `SpeechSynthesis` / text input, so end-to-end latency stays under 3 seconds.
+- Enforce a 2.5-second timeout per upstream API call, with graceful fallback to browser `SpeechSynthesis` / text input. The target is under 3 seconds end to end; chained calls can exceed it.
+- Live TTS speakers: `female` -> `priya`, `male` -> `shubh`, with the reply `language_code`.
 
 ## MOCK_MODE
 
@@ -23,7 +24,7 @@ When `MOCK_MODE=true` or keys are blank, run deterministic rule/mock extraction 
 
 ## Intents
 
-`credit_sale`, `payment_received`, `mixed_entry`, `balance_query`, `summary_query`, `send_reminder`, `undo`, `confirm`, `cancel`, `unknown`
+`credit_sale`, `payment_received`, `mixed_entry`, `cash_sale`, `balance_query`, `summary_query`, `send_reminder`, `undo`, `confirm`, `cancel`, `navigate`, `set_voice`, `export_csv`, `pin_change_blocked`, `stock_add`, `stock_set`, `stock_untrack`, `low_stock_query`, `stock_unclear`, `broadcast_offer`, `unknown`
 
 ## Edge statuses
 
@@ -33,6 +34,35 @@ When `MOCK_MODE=true` or keys are blank, run deterministic rule/mock extraction 
 | `disambiguate` | more than one customer matches | "Ramesh Gupta (B-12) ya Ramesh Yadav (doodh)?" |
 | `new_customer` | no customer matches | "\<Name\> list mein nahi hai. Naya customer jodein?" |
 | `needs_amount` | item has no saved price | "\<Item\> ka rate save nahi hai—kitne rupaye likhne hain?" |
+
+## Cash sales
+
+Cash or nakad plus sale wording ("Cash mein 2 kilo cheeni biki", "Sold 3 litre milk cash", "Cash sale 150"). Udhaar words, questions and customer payments ("Ramesh ne 500 cash diye") are never cash sales. Confirm with "Cash Sale — No Udhaar".
+
+## App commands
+
+Strict matching: every word must belong to the command's vocabulary.
+
+- Tabs: "Home dikhao", "Customers kholo", "Analytics dikhao", "Settings kholo".
+- Voice: "Male voice lagao", "Female voice chuno", "Speak in English", "Switch to Hindi", "Switch to Tamil".
+- "CSV export karo" only opens the PIN pop-up.
+- The Shop PIN can never be changed by voice, and Fresh Shop Reset has no voice command.
+
+## Reply voice
+
+`voice_gender` (`female` default, `male`) and `preferred_language` (`auto` default, `en-IN`, `hi-IN`, `ta-IN`). Auto: Tamil script -> `ta-IN`; Devanagari or Hinglish -> `hi-IN`; otherwise `en-IN`. Responses carry `reply_language`, `voice_gender` and `speech_text`. Demo mode uses browser `en-IN` / `hi-IN` voices; there is no Tamil reply phrasing yet.
+
+## Hands-free confirmation
+
+Listen only after the prompt finishes. Classify with `/api/voice/confirm-reply` (writes nothing): save only on a clear yes with confidence >= 0.65; unknown words, numbers or mixed signals are `unclear`. Keep tap buttons visible, and ignore late replies after a tap.
+
+## Stock commands
+
+Need "stock", a known item, a quantity and exactly one add or set verb; otherwise `stock_unclear` and change nothing. "tracking band karo" stops tracking. "Kya khatam hone wala hai?" is `low_stock_query`. Changes apply immediately, so read back old and new counts. A known customer or udhaar/payment words make it khata speech.
+
+## Offer broadcast
+
+An offer or discount word plus a send or make word, with no customer and no khata words. Extract template, occasion, discount (1-90) and new item name only from what was said; never invent them. Voice prepares links; it never sends.
 
 ## Deterministic math
 

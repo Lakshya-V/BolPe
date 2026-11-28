@@ -1,6 +1,6 @@
 # BolPe — बोलिए, खाता लिखिए
 
-A voice-first khata (shop udhaar ledger) for Indian kirana stores. Speak in Hindi, Hinglish or Tamil, check the pop-up, say yes, and it is written. Built as a mobile PWA (React + Vite) on FastAPI + SQLite, served on one port.
+A voice-first khata (shop udhaar ledger) for Indian kirana stores. Speak in Hindi, Hinglish, English or Tamil, check the pop-up, say yes, and it is written. It also records cash sales, tracks stock for the items you choose, and prepares WhatsApp reminders and offers. Built as a mobile PWA (React + Vite) on FastAPI + SQLite, served on one port.
 
 ## 1. Run it (one command, zero API keys)
 
@@ -17,7 +17,7 @@ No `.env` file and no API keys are needed: the app starts with `MOCK_MODE=true`,
 
 ## 2. Demo guide
 
-**Demo Shop PIN: `1234`.** It protects PIN change, UPI ID update, customer anonymize, CSV export and `/api/metrics`. Five wrong tries lock it for 60 seconds.
+**Demo Shop PIN: `1234`.** It protects PIN change, shop name and UPI ID updates, customer anonymize, CSV export, Fresh Shop Reset and `/api/metrics`. Five wrong tries lock it for 60 seconds.
 
 On the Home tab, type a command into the text box, tap an example chip, pick from **Quick demo**, or press **बोलिए / Speak**.
 
@@ -34,7 +34,57 @@ On the Home tab, type a command into the text box, tap an example chip, pick fro
 
 Nothing is saved until you confirm. After confirming you have **10 seconds** to **Undo**; undo adds reversal entries and never erases history. The **Noisy clip** quick demo shows the "please repeat" path.
 
-Then try **Customers** (Doorstep filter, WhatsApp reminder, item rates), **Analytics** (credit vs. recovery, Margin on Sales, overdue buckets) and **Settings** (UPI QR, CSV backup).
+### Hands-free confirmation
+
+When the pop-up finishes reading the entry, it listens by itself. Say **haan**, **yes** or **likho** to save, or **nahi** or **cancel** to drop it. Anything unclear saves nothing, and the **Haan, likho** and **Cancel** buttons stay on screen. Starting a command still takes a tap on the mic.
+
+### Cash sales
+
+| Say or type | What it does |
+| --- | --- |
+| `Cash mein 2 kilo cheeni biki` | Cash sale of 2 kg sugar, no customer |
+| `Sold 3 litre milk cash` | The same, in English |
+| `Cash sale 150` | Amount-only cash sale |
+
+Or tap **+ Cash Sale**. Cash sales count in total sales, Margin on Sales and top items, and never change anyone's balance.
+
+### Voice control
+
+| Say or type | What it does |
+| --- | --- |
+| `Home dikhao`, `Customers kholo`, `Analytics dikhao`, `Settings kholo` | Switch tabs (use the floating mic on other tabs) |
+| `Male voice lagao`, `Female voice chuno` | Change the reply voice |
+| `Speak in English`, `Switch to Hindi`, `Switch to Tamil` | Change the reply language |
+| `CSV export karo` | Opens the PIN pop-up, then downloads |
+
+The Shop PIN cannot be changed by voice. Voice and language can also be set in **Settings → Voice & Language**. Most Tamil-mode replies are currently spoken in English.
+
+### Stock (only for items you choose)
+
+The demo tracks sugar (25 kg), milk (4 L, already **Low Stock**) and rice (15 kg). Other items are untracked.
+
+| Say or type | What it does |
+| --- | --- |
+| `Kya khatam hone wala hai?` | Lists low-stock items |
+| `20 kilo cheeni stock mein add karo` | Adds a delivery |
+| `Atta ka stock 30 kilo set karo` | Sets the count and starts tracking |
+| `Cheeni ka stock tracking band karo` | Stops tracking |
+
+Sales deduct tracked stock and undo restores it. Voice stock changes apply immediately. In **Customers → Item Rates** you can also switch **Track Stock** on or off and use **+ Stock**.
+
+### Offers and festival broadcasts
+
+On **Customers**, pick **Festival Offer**, **Weekend Discount** or **New Stock Arrived**, or say `Diwali 10% discount offer sabko bhejo` or `Naya basmati chawal aaya hai offer banao`. BolPe prepares one WhatsApp link per customer with a phone; you send each one yourself.
+
+> **Demo phone numbers** use the series `9190000000NN`. We know of no officially reserved fictitious range for Indian mobiles, so **do not press send** while using demo data.
+
+### More to try
+
+**Customers** (Doorstep filter, WhatsApp reminder), **Analytics** (total sales, credit vs. recovery, Margin on Sales, overdue buckets) and **Settings** (UPI QR, CSV backup).
+
+### Starting your own shop
+
+**Settings → Fresh Shop Reset** (PIN required) **permanently deletes** all customers and ledger data, and clears stock tracking and the UPI ID. Items, rates, shop name and PIN stay. It is meant for wiping demo or test data. Afterwards, set your shop and owner name in **Settings → Dukaan**, change the PIN, and set your UPI ID.
 
 > **About the mic:** in demo mode, **Speak** uses the browser's own speech recognition (try Chrome or Edge). It needs no API key, but the browser may use its vendor's online speech service. If your browser has none, use the text box, chips or Quick demo. Fonts load from Google Fonts and fall back to system fonts offline.
 
@@ -48,7 +98,7 @@ cloudflared tunnel --url http://localhost:8000
 
 Open the printed `https://…trycloudflare.com` URL on your phone.
 
-> **Warning:** anyone with the tunnel URL can open the app and add ledger entries, and the demo PIN is public. Use demo data only, and stop the tunnel when you are done.
+> **Warning:** anyone with the tunnel URL can open the app and add ledger entries, and with the public demo PIN they can erase the shop. Use demo data only, and stop the tunnel when you are done.
 
 ## 4. Local development
 
@@ -110,4 +160,4 @@ Live mode caps each upstream call at 2.5 seconds and falls back to browser speec
 
 ## 6. Security
 
-Money is stored as integer paise, the PIN is bcrypt-hashed and checked on the server, and deleting a customer anonymizes them while keeping ledger history. This is a single-shop demo without user login, so do not expose it publicly with real data. See [SECURITY.md](SECURITY.md).
+Money is stored as integer paise, the PIN is bcrypt-hashed and checked on the server, and deleting a customer anonymizes them while keeping ledger history (Fresh Shop Reset, which erases everything, is the exception). This is a single-shop demo without user login, so do not expose it publicly with real data. See [SECURITY.md](SECURITY.md).

@@ -25,7 +25,11 @@ ITEMS = [
     ("Toor Dal", "toor,tur,tuvar,arhar,dal,daal,paruppu", "kg", 16000, 14000),
     ("Milk", "milk,doodh,dudh,paal", "l", 6000, 5400),
     ("Sunflower Oil", "sunflower,oil,tel,ennai", "l", None, None),  # no saved rate -> needs_amount demo
+    ("Rice", "rice,chawal,chaval,basmati,arisi", "kg", 6000, 5200),
 ]
+
+# Items that demonstrate stock tracking; all others stay untracked (NULL). Milk starts low.
+DEMO_STOCK_MILLI = {"Cheeni": 25_000, "Milk": 4_000, "Rice": 15_000}
 
 # Entries: ("sale", days_ago, rupees) | ("sale", days_ago, [(item, qty) | (item, qty, rupees)]) | ("pay", days_ago, rupees)
 CUSTOMERS = [
@@ -89,6 +93,10 @@ def seed_demo_shop(connection: sqlite3.Connection) -> None:
         for kind, days_ago, payload in spec["entries"]:
             when = now - timedelta(days=days_ago, hours=1)
             ledger_store.insert_group(connection, shop_id, customer_id, _seed_lines(kind, payload, items), when)
+
+    for name, stock_milli in DEMO_STOCK_MILLI.items():
+        connection.execute("UPDATE items SET stock_milli = ? WHERE id = ? AND shop_id = ?",
+                           (stock_milli, items[name]["id"], shop_id))
 
 
 def _seed_lines(kind: str, payload, items: dict) -> list[dict]:

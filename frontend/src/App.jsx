@@ -24,6 +24,12 @@ export default function App() {
   const [pinRequest, setPinRequest] = useState(null);
   const [voiceRequest, setVoiceRequest] = useState(null);
   const clearVoiceRequest = useCallback(() => setVoiceRequest(null), []);
+  const [offerRequest, setOfferRequest] = useState(null);
+  const clearOfferRequest = useCallback(() => setOfferRequest(null), []);
+  const openOffer = useCallback((offer) => {
+    setOfferRequest({ ...offer, id: Date.now() });
+    setTab("customers");
+  }, []);
   const pinCache = useRef(null);
 
   const notify = useCallback((message, tone = "info") => setToast({ message, tone, id: Date.now() }), []);
@@ -65,6 +71,7 @@ export default function App() {
   const shared = {
     health, settings, refreshKey, refresh, notify, withPin, forgetPin, goTo: setTab,
     voiceRequest, onVoiceRequestHandled: clearVoiceRequest,
+    openOffer, offerRequest, onOfferHandled: clearOfferRequest,
   };
   const Active = TABS.find((t) => t.id === tab).Component;
 

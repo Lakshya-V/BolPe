@@ -15,6 +15,10 @@ PENDING_TTL_SECONDS = 30 * 60
 MAX_AMOUNT_PAISE = 1_000_000_000  # ₹1 crore per line
 MAX_QUANTITY_MILLI = 1_000_000  # 1,000 units per line
 
+# Stock (opt-in per item)
+MAX_STOCK_MILLI = 100_000_000  # 100,000 units
+LOW_STOCK_THRESHOLD_MILLI = 5_000  # default: 5 units
+
 # Shop PIN (see SECURITY.md)
 PIN_MAX_ATTEMPTS = 5
 PIN_LOCKOUT_SECONDS = 60
