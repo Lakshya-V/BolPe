@@ -1,6 +1,7 @@
 import { api } from "./api.js";
 
 export const MAX_SECONDS = 15;
+const SILENCE_MS = 2200; // quiet for this long after speech means the shopkeeper has finished
 
 let audioContext;
 
@@ -66,17 +67,68 @@ export function listenOnce({ lang = "hi-IN", maxMs = MAX_SECONDS * 1000 } = {}) 
   return { promise, stop: () => recognition.stop(), abort: () => recognition.abort() };
 }
 
-/** Raw mic capture (live Sarvam mode). Resolves {blob, durationMs}. */
+/**
+ * Decides when speech has ended, from one loudness (RMS) sample at a time.
+ * It never fires before speech is heard, and the quiet level adapts to the shop's background noise.
+ * If the noise never drops, the 15-second limit or a second tap still ends the recording.
+ */
+export function createSilenceDetector({ silenceMs = SILENCE_MS, ignoreMs = 500 } = {}) {
+  let floor = Infinity;
+  let loudFrames = 0;
+  let started = false;
+  let lastVoice = 0;
+  return (rms, elapsedMs) => {
+    if (elapsedMs < ignoreMs) return false; // the start chime must not count as speech
+    floor = Math.min(rms, floor * 1.01);
+    const loud = rms > Math.min(0.06, Math.max(0.015, floor * 3));
+    loudFrames = loud ? loudFrames + 1 : 0;
+    if (loudFrames >= 3) started = true; // a tap or a click is not speech
+    if (loud && started) lastVoice = elapsedMs;
+    return started && elapsedMs - lastVoice >= silenceMs;
+  };
+}
+
+/** Calls `onSilence` once the speaker stops. Returns a cleanup. No Web Audio: tap to stop. */
+function watchSilence(stream, onSilence) {
+  try {
+    audioContext ??= new (window.AudioContext || window.webkitAudioContext)();
+    if (audioContext.state === "suspended") audioContext.resume();
+    const source = audioContext.createMediaStreamSource(stream);
+    const analyser = audioContext.createAnalyser();
+    analyser.fftSize = 2048;
+    source.connect(analyser); // not connected to the speakers
+    const samples = new Float32Array(analyser.fftSize);
+    const detect = createSilenceDetector();
+    const started = performance.now();
+    const timer = setInterval(() => {
+      analyser.getFloatTimeDomainData(samples);
+      let sum = 0;
+      for (const value of samples) sum += value * value;
+      if (detect(Math.sqrt(sum / samples.length), performance.now() - started)) onSilence();
+    }, 100);
+    return () => {
+      clearInterval(timer);
+      source.disconnect();
+    };
+  } catch {
+    return () => {};
+  }
+}
+
+/** Raw mic capture (live Sarvam mode). Stops on silence, a tap or `maxMs`. Resolves {blob, durationMs}. */
 export async function recordAudio({ maxMs = MAX_SECONDS * 1000 } = {}) {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   const recorder = new MediaRecorder(stream);
   const chunks = [];
   const started = performance.now();
   let timer;
+  let stopWatching = () => {};
+  const stop = () => recorder.state !== "inactive" && recorder.stop();
   const promise = new Promise((resolve) => {
     recorder.ondataavailable = (event) => event.data.size && chunks.push(event.data);
     recorder.onstop = () => {
       clearTimeout(timer);
+      stopWatching();
       stream.getTracks().forEach((track) => track.stop());
       resolve({
         blob: new Blob(chunks, { type: recorder.mimeType || "audio/webm" }),
@@ -85,8 +137,9 @@ export async function recordAudio({ maxMs = MAX_SECONDS * 1000 } = {}) {
     };
   });
   recorder.start();
-  timer = setTimeout(() => recorder.state !== "inactive" && recorder.stop(), maxMs);
-  return { promise, stop: () => recorder.state !== "inactive" && recorder.stop() };
+  timer = setTimeout(stop, maxMs);
+  stopWatching = watchSilence(stream, stop);
+  return { promise, stop };
 }
 
 /** Recognition needs one concrete language; "auto" listens in Hindi, which also catches Hinglish. */
@@ -140,7 +193,7 @@ if (typeof window !== "undefined") window.speechSynthesis?.getVoices(); // warm-
 
 let sequence = 0; // only the newest utterance may be cancelled by its owner
 let player = null; // one shared <audio> element, so two clips can never play at once
-const FETCH_LIMIT_MS = 4500; // the server gives up after 3 s (neural) or 2.5 s (Sarvam)
+const FETCH_LIMIT_MS = 9500; // longer than the server's limits: 8 s (Sarvam) and 3 s (neural)
 
 // "Is the app talking right now?" for the on-screen wave. True only while audio is audible.
 let speaking = false;
@@ -191,11 +244,12 @@ function fetchSpeech(body) {
 }
 
 /**
- * Speak a prompt. The server returns neural audio (edge-tts in demo mode, Sarvam when live);
- * if it can't, a browser Indian voice is used.
+ * The one way this app speaks: every pop-up, prompt and answer comes through here.
+ * The server returns neural audio (Sarvam bulbul when live, edge-tts in demo mode);
+ * only if it can't, a browser Indian voice is used.
  * Returns { done, cancel }. `done` resolves true only if speech finished uninterrupted.
  */
-export function speak(text, { lang = "hi-IN", gender = "female" } = {}) {
+export function speakText(text, { lang = "hi-IN", gender = "female" } = {}) {
   const mine = ++sequence;
   stopPlayback(); // never overlap or queue behind an older sentence
   let resolveDone;
@@ -237,8 +291,13 @@ export function speak(text, { lang = "hi-IN", gender = "female" } = {}) {
     const synth = window.speechSynthesis;
     if (!synth) return settle(true);
     // The browser fallback speaks Hinglish with a Hindi voice, everything else in Indian English.
-    const target = lang === "hi-IN" ? "hi-IN" : "en-IN";
-    const { voice, genderMatched } = pickVoice(await loadVoices(), target, gender);
+    // Tamil script (the screen-language confirmation) needs a Tamil voice, or none chosen by us.
+    const tamil = /[\u0B80-\u0BFF]/.test(text);
+    const target = tamil ? "ta-IN" : lang === "hi-IN" ? "hi-IN" : "en-IN";
+    const voices = await loadVoices();
+    const { voice, genderMatched } = tamil
+      ? { voice: voices.find((v) => voiceLang(v) === "ta-in") ?? null, genderMatched: false }
+      : pickVoice(voices, target, gender);
     if (stale()) return settle(false);
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = voice ? voice.lang : target;

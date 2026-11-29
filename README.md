@@ -19,7 +19,7 @@ No `.env` file and no API keys are needed: the app starts with `MOCK_MODE=true`,
 
 **Demo Shop PIN: `1234`.** It protects PIN change, shop name and UPI ID updates, customer anonymize, CSV export, Fresh Shop Reset and `/api/metrics`. Five wrong tries lock it for 60 seconds.
 
-On the Home tab, type a command into the text box, tap an example chip, open **Quick demo**, or press **बोलिए / Speak**.
+On the Home tab, type a command into the text box, tap an example chip, open **Quick demo**, or press **बोलिए / Speak**. (In live mode, the chips and Quick demo are tucked behind a **Sample commands** link.)
 
 ### Quick demo presets
 
@@ -56,9 +56,17 @@ On the Home tab, type a command into the text box, tap an example chip, open **Q
 
 No khata or cash entry is saved until you confirm. After confirming you have **10 seconds** to **Undo**; undo adds reversal entries and never erases history.
 
-### Hands-free confirmation
+### Hands-free confirmation and forms
 
 When the pop-up finishes reading the entry, it listens by itself. Say **haan**, **yes** or **likho** to save, or **nahi** or **cancel** to drop it. Anything unclear saves nothing, and the **Haan, likho** and **Cancel** buttons stay on screen. Starting a command still takes a tap on the mic.
+
+The same loop fills forms:
+
+- **Add Customer** (say `Naya customer jodo`, or tap **+ Naya customer** on Customers): it asks for the name, then the mobile number (or say **skip**), then **Save karein?** Only a clear yes, or a tap on Save, saves.
+- **Which customer?** Say the surname, tag or house number ("Gupta", "doodh wale", "B-12"), or "pehla" / "doosra".
+- **New customer inside an udhaar entry:** say a mobile number or **skip**, then confirm the entry as usual. "Nahi" drops it.
+
+After two unclear answers it stops listening and waits for the mic button or a tap. Typing in a field stops the voice loop. Replies in pop-ups use the browser's speech recognition, so they need a browser that has it.
 
 ### Cash sales
 
@@ -77,9 +85,13 @@ Or tap **+ Cash Sale**. Cash sales count in total sales, Margin on Sales and top
 | `Home dikhao`, `Customers kholo`, `Analytics dikhao`, `Settings kholo` | Switch tabs (use the floating mic on other tabs) |
 | `Male voice lagao`, `Female voice chuno` | Change the reply voice |
 | `Speak in English`, `Switch to Hindi`, `Switch to Tamil` | Change the reply language |
+| `Screen Hindi mein karo`, `Display language English karo`, `App Tamil mein dikhao` | Change the language of the text on screen |
+| `Naya customer jodo`, `Add new customer` | Open the voice-filled Add Customer form |
 | `CSV export karo` | Opens the PIN pop-up, then downloads |
 
-The Shop PIN cannot be changed by voice. Voice and language can also be set in **Settings → Voice & Language**. Most Tamil-mode replies are currently spoken in English.
+The Shop PIN cannot be changed by voice. Most Tamil-mode replies are currently spoken in English.
+
+**Settings → Voice & Language** has two separate controls: **Display Language** (screen text: Hinglish, English, हिन्दी or தமிழ், saved on the device) and the **Voice Language and Female / Male voice** (what BolPe listens for and speaks). Changing one never changes the other. Names, item names and most server messages are shown as they are.
 
 ### Stock (only for items you choose)
 
@@ -167,11 +179,13 @@ npm --prefix frontend run build   # writes backend/static/
 uvicorn app.main:app --reload --app-dir backend --port 8000
 ```
 
-Run the tests (they use a temporary database and block external network calls; build the UI first so the static-file tests are not skipped):
+Run the tests (**423 tests**; they use a temporary database and block external network calls; build the UI first so the static-file tests are not skipped):
 
 ```bash
 pytest -q
 ```
+
+During development, **61 headless browser checks** also passed, with speech, the microphone and audio simulated and live mode faked. That harness is not part of this repository, so `pytest` does not run them.
 
 For live UI reload, keep the backend running and start Vite in a second terminal (it proxies `/api` to port 8000):
 
@@ -198,15 +212,37 @@ Everything is optional. To change a setting, copy `.env.example` to `.env`. Neve
 | `LIVE_API_DAILY_LIMIT` | `150` | Maximum Sarvam / OpenAI requests per day (IST) in live mode. `0` = unlimited; blank or invalid values mean 150 |
 | `DATABASE_PATH` | `/app/data/bolpe.db` in Docker, `./data/bolpe.db` locally | SQLite file. In Docker, keep it inside `/app/data` or the data will not persist |
 
-Live mode caps each upstream call at 2.5 seconds and falls back to browser speech or text input on failure.
+### Live mode (Sarvam)
+
+Set `MOCK_MODE=false` and `SARVAM_API_KEY`, then restart. **Live mode has only been tested against a mock server, not the real Sarvam or OpenAI services.**
+
+- **Understanding commands:** `sarvam-105b`, through `POST /v2/chat/completions`, chooses what most commands mean ([`intent_router.py`](backend/app/intent_router.py)). Navigation, screen language, voice settings, add customer, CSV export, PIN, yes / no and undo are recognised by the built-in parser first and never sent to the model.
+- **Money stays in Python:** a complete money or stock command the parser can read keeps its numbers. A model rewrite is refused if it adds a number that wasn't said, or picks between customers with the same name. The model cannot change stock, undo or confirm. Every entry still needs your confirmation.
+- **Checking it:** each voice response has a `source` field: the model name (`sarvam-105b`) or `deterministic`.
+- **Timeouts:** 7 seconds each for speech-to-text and each model call, and 8 seconds for speech. One command can wait up to 14 seconds for its answer (21 for a business question), plus up to 8 for the voice. On failure BolPe uses the built-in parser or template, the browser voice, or asks you to type.
+- **Recording** stops by itself after about 2.2 seconds of silence, or at 15 seconds, or when you tap. In a noisy shop it may not detect the silence.
+
+> A possible issue to check with a real key: Sarvam documents how to turn model reasoning off for `sarvam-105b` on `/v1` only. If `/v2` ignores the setting, replies may be slow or empty, and commands will show `source: deterministic`.
+
+### Privacy in live mode
+
+| What | Sent to | When |
+| --- | --- | --- |
+| Main mic **audio**, with everything said in it | Sarvam speech-to-text | Every recording. This includes PINs or phone numbers if you say them |
+| **Command text**, typed or transcribed, with any names, amounts or numbers in it | The LLM provider (Sarvam, or OpenAI) | Most commands. Not sent: the app commands listed above, text in which the parser hears the word "PIN", and empty or low-confidence speech |
+| Business figures, which can include an overdue customer's name | The LLM provider | Business questions |
+| **Text of spoken replies**: names, amounts, balances | Sarvam text-to-speech (Microsoft after the daily limit) | Whenever BolPe speaks |
+| **Spoken answers in pop-ups**, including a new customer's name and mobile | The browser's speech recognition, which may use its vendor's online service | In both live and demo mode |
+
+Typing instead of speaking avoids sending audio, but the typed command can still go to the LLM. `MOCK_MODE=true` stops all Sarvam and OpenAI calls (the demo voices and browser services above still apply). To keep Sarvam voice but use no language model, set `LLM_PROVIDER=openai` and leave `OPENAI_API_KEY` blank. Tell your customers, and get any consent you need, before using real data.
 
 ### Live API daily limit
 
-`LIVE_API_DAILY_LIMIT` guards against unexpected cost. It counts **each request**, not each spoken command: one command can use up to three (speech-to-text, an LLM step and text-to-speech). Requests that fail or time out also count. The count is saved in the database, so restarting does not reset it, and neither does Fresh Shop Reset. It starts again at midnight IST. (Deleting the database, for example with `docker compose down -v`, also deletes the count.)
+`LIVE_API_DAILY_LIMIT` guards against unexpected cost. It counts **each request**, not each spoken command: a spoken command typically uses three (speech-to-text, routing and speech), and a business question four. Extra prompts and retries use more, so 150 is about 50 spoken commands or fewer. Requests that fail or time out also count. The count is saved in the database, so restarting does not reset it, and neither does Fresh Shop Reset. It starts again at midnight IST. (Deleting the database, for example with `docker compose down -v`, also deletes the count.)
 
 When the limit is reached, the app keeps working with built-in features:
 
-- **Understanding commands:** the built-in parser, with no LLM rewrite.
+- **Understanding commands:** the built-in parser, with no LLM routing.
 - **Business answers:** the template built from your own figures.
 - **Listening:** the browser's speech recognition, or typing. The first mic tap after the limit may ask you to tap again.
 - **Speaking:** the `edge-tts` voice, or the browser voice if `NEURAL_TTS_ENABLED=false`.

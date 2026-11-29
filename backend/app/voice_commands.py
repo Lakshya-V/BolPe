@@ -21,6 +21,7 @@ ko ke ka ki ne se hai hain aur nahi nahin rupaye rupay likh likho diye diya jama
 baaki baki kitna kitne kitni aaj dikhao kholo lagao chuno karo kar mein biki bika becha beche
 bhejo wale wala kaunsa kya pichle pichhle hafte hisaab hisab bikri aadha dedh dhai paav paanch
 haan yaad mahine sabse bolo boliye badlo zyada koi kaat cheeni atta doodh nakad mila mile
+naya nayi jodo jodiye jao
 """.split())
 
 
@@ -44,7 +45,22 @@ _TABS = {
 _NAV_VERBS = {"dikhao", "dikha", "dikhaiye", "kholo", "khol", "kholiye", "open", "show", "go", "jao",
               "chalo", "switch"}
 _NAV_FILLERS = {"to", "the", "tab", "page", "screen", "pe", "par", "mein", "me", "ko", "please", "do",
-                "wapas", "back", "kar", "karo"}
+                "wapas", "back", "kar", "karo", "zara", "mujhe", "bhai", "ab", "na"}
+# Display Language (screen text). It needs a "screen" word, so "Switch to Hindi" stays a voice command.
+_UI_ANCHORS = {"screen", "display", "app", "ui"}
+_UI_LANGUAGES = {"hinglish": "hinglish", "english": "en", "angrezi": "en", "hindi": "hi", "tamil": "ta"}
+_UI_FILLERS = {"language", "bhasha", "text", "mein", "me", "in", "to", "the", "a", "please", "karo", "kardo",
+               "kar", "do", "dikhao", "dikha", "dikhaiye", "show", "badlo", "badal", "change", "switch", "set",
+               "rakho", "ko", "ki", "ka", "chuno", "lagao", "select", "use", "ab", "zara"}
+UI_REPLIES = {  # Display Language -> (reply language, spoken confirmation)
+    "hinglish": ("hi-IN", "Screen ab Hinglish mein hai"),
+    "en": ("en-IN", "The screen is now in English"),
+    "hi": ("hi-IN", "स्क्रीन अब हिन्दी में है"),
+    "ta": ("ta-IN", "திரை இப்போது தமிழில் உள்ளது"),
+}
+_CUSTOMER_WORDS = {"customer", "customers", "grahak"}
+_ADD_CUSTOMER_VERBS = {"add", "jodo", "jod", "jodna", "create", "banao", "naya", "nayi", "new"}
+_ADD_CUSTOMER_FILLERS = {"ek", "a", "karo", "kar", "do", "kardo", "please", "ko", "hai", "karna"}
 _GENDERS = {"female": "female", "ladies": "female", "mahila": "female", "aurat": "female",
             "male": "male", "gents": "male", "mard": "male", "purush": "male"}
 _LANGUAGE_WORDS = {"english": "en-IN", "angrezi": "en-IN", "hindi": "hi-IN", "tamil": "ta-IN",
@@ -153,6 +169,7 @@ def detect_offer(tokens: list[str], normalized: str, shop_items: list[str]) -> d
 
 
 COMMAND_VOCAB = (set(_TABS) | _NAV_VERBS | set(_GENDERS) | set(_LANGUAGE_WORDS) | _VOICE_TRIGGERS
+                 | _UI_ANCHORS | set(_UI_LANGUAGES) | _CUSTOMER_WORDS | _ADD_CUSTOMER_VERBS | {"zara", "mujhe", "ab"}
                  | _CSV_WORDS | _PIN_CHANGE | _OFFER_WORDS | _BROADCAST_VERBS | set(_FESTIVALS)
                  | STOCK_SET_VERBS | _STOCK_STOP | {"pin", "stock", "khatam", "tracking", "low", "kam",
                                                     "weekend"})
@@ -168,6 +185,11 @@ def detect_command(tokens: list[str]) -> tuple[str, dict] | None:
     # The Shop PIN can never be changed by voice. Checked first so digits are never read as money.
     if "pin" in present and (present & _PIN_CHANGE or any(re.fullmatch(r"\d{4}", t) for t in words)):
         return "pin_change_blocked", {}
+
+    screen_languages = {_UI_LANGUAGES[t] for t in present if t in _UI_LANGUAGES}
+    if (len(screen_languages) == 1 and present & _UI_ANCHORS
+            and present <= _UI_ANCHORS | set(_UI_LANGUAGES) | _UI_FILLERS):
+        return "change_ui_language", {"ui_language": screen_languages.pop()}
 
     tabs = {_TABS[t] for t in present if t in _TABS}
     if len(tabs) == 1 and present & _NAV_VERBS and present <= set(_TABS) | _NAV_VERBS | _NAV_FILLERS:
@@ -185,6 +207,10 @@ def detect_command(tokens: list[str]) -> tuple[str, dict] | None:
             changes["preferred_language"] = languages.pop()
         return "set_voice", changes
 
+    if (present & _CUSTOMER_WORDS and present & _ADD_CUSTOMER_VERBS
+            and present <= _CUSTOMER_WORDS | _ADD_CUSTOMER_VERBS | _ADD_CUSTOMER_FILLERS):
+        return "add_customer", {}
+
     if present & _CSV_ANCHORS and present <= _CSV_WORDS:
         return "export_csv", {}
     return None
@@ -197,6 +223,7 @@ _YES = _STRONG_YES | {"likh", "likho", "likhdo", "save", "ok", "okay", "sahi", "
                       "pakka", "done"}
 _NO = {"nahi", "nahin", "nai", "no", "not", "dont", "don", "cancel", "mat", "rehne", "vendam", "ruko",
        "stop", "illa", "chhodo", "chodo"}
+NEGATIONS = frozenset(_NO)
 _REPLY_FILLERS = {"ji", "hai", "kar", "karo", "kardo", "do", "de", "dijiye", "please", "bilkul", "it",
                   "t", "do", "yeh", "ye", "isko"}
 
@@ -281,6 +308,9 @@ def _english_speech(result: dict) -> str | None:
         return "Voice settings updated."
     if intent == "export_csv":
         return "Enter your PIN to download the CSV."
+    if intent == "add_customer":
+        name = result["new_customer_name"]
+        return f"Adding {name}." if name else "Say the customer's name."
     if intent == "pin_change_blocked":
         return "The PIN cannot be changed by voice. Please change it in Settings."
     if intent in ("stock_add", "stock_set", "stock_untrack", "low_stock_query", "stock_unclear",
@@ -295,6 +325,8 @@ def _english_speech(result: dict) -> str | None:
 
 def speech_text(result: dict, reply_language: str) -> str:
     """What to read aloud. Tamil has no translated phrasing yet, so it uses English."""
+    if result["intent"] == "change_ui_language" and result["status"] == "action":
+        return result["prompt"]  # already written in the newly chosen language
     if reply_language != "hi-IN":
         english = _english_speech(result)
         if english:

@@ -37,7 +37,8 @@ BolPe is a voice-first khata (shop udhaar ledger) for Indian kirana stores. This
 | --- | --- |
 | `main.py` | App setup, database initialization on startup, `/api/health`, static file serving |
 | `routers/` | HTTP endpoints: `voice`, `ledger`, `customers` (also items), `analytics`, `settings` (also export and metrics) |
-| `voice_pipeline.py` | Deterministic parser, business-answer phrasing, upstream AI calls |
+| `voice_pipeline.py` | Deterministic parser, business-answer phrasing, upstream AI calls, spoken customer choice |
+| `intent_router.py` | Live-mode intent routing by the LLM, with guards on what it may decide |
 | `voice_commands.py` | Language detection, app voice commands, stock and offer phrases, yes/no replies, spoken phrasing |
 | `stock.py` | Opt-in stock reads and manual changes |
 | `offers.py` | WhatsApp offer messages and links |
@@ -48,6 +49,17 @@ BolPe is a voice-first khata (shop udhaar ledger) for Indian kirana stores. This
 | `database.py`, `seed.py` | Schema, connection settings, startup migrations, demo data |
 | `auth.py` | PIN hashing, verification, lockout |
 | `schemas.py`, `money.py`, `limits.py`, `config.py`, `timeutil.py`, `metrics.py` | Validation, integer money helpers, fixed limits, environment settings, clock, in-memory counters |
+
+### Frontend voice modules
+
+| File (in `frontend/src/`) | Responsibility |
+| --- | --- |
+| `voice.js` | Chimes, recording with silence auto-stop, browser recognition, and `speakText()`, the only way the app speaks |
+| `useHandsFree.js` | Ask aloud, then listen once; late replies are ignored |
+| `voiceForm.js` | Reads spoken names, mobile numbers, skip and cancel |
+| `components/AddCustomerSheet.jsx` | Voice-filled Add Customer form |
+| `components/VoiceFlow.jsx` | Confirmation, which-customer, new-customer, amount and answer pop-ups |
+| `i18n/uiStrings.js`, `i18n/UiLanguage.jsx` | Display Language strings (Hinglish, English, Hindi, Tamil) |
 
 ### Single-port serving
 
@@ -89,15 +101,15 @@ The container runs as the unprivileged `bolpe` user, with all Linux capabilities
 
 ## 2. Implemented Features (Current Status)
 
-"Tested" means covered by the `pytest` suite, which exercises the backend and the serving of built files. **The repository has no automated tests for the React UI.** Live AI integration is tested only against a mocked HTTP server, **not against the real Sarvam or OpenAI services**.
+"Tested" means covered by the `pytest` suite, which exercises the backend and the serving of built files. **The repository has no automated UI tests** (see [Test coverage](#test-coverage) for the browser checks run outside it). Live AI integration is tested only against a mocked HTTP server, **not against the real Sarvam or OpenAI services**.
 
 ### Demo mode vs. live mode
 
 | Capability | `MOCK_MODE=true` or blank keys | `MOCK_MODE=false` with keys |
 | --- | --- | --- |
-| Understanding a command | Built-in deterministic parser | Same parser first. The LLM is asked to rewrite a command only if the parser returns `unknown` |
+| Understanding a command | Built-in deterministic parser | The parser recognises app commands. Otherwise the LLM routes the intent, within [guards](#310-live-intent-routing) |
 | Speech-to-text | Browser speech recognition, where supported | Audio uploaded to Sarvam STT |
-| Spoken prompts | `edge-tts` Indian neural voices (online, MP3), falling back to the browser voice | Sarvam TTS (`priya` female, `shubh` male), falling back to the browser. `edge-tts` is not used |
+| Spoken prompts | `edge-tts` Indian neural voices (online, MP3), falling back to the browser voice | Sarvam TTS (`priya` female, `shubh` male), falling back to the browser. `edge-tts` is used only after the daily limit |
 | Business answers | Hinglish template filled from SQL results | LLM phrasing of SQL results, falling back to the template |
 | Money and quantity math | Python | Python |
 
@@ -105,7 +117,7 @@ Voice is "live" (STT and TTS) only when `MOCK_MODE=false` **and** `SARVAM_API_KE
 
 ### Voice processing
 
-- Intents: `credit_sale`, `payment_received`, `mixed_entry`, `cash_sale`, `balance_query`, `summary_query`, `send_reminder`, `undo`, `confirm`, `cancel`, `navigate`, `set_voice`, `export_csv`, `pin_change_blocked`, `stock_add`, `stock_set`, `stock_untrack`, `low_stock_query`, `stock_unclear`, `broadcast_offer`, `unknown`.
+- Intents: `credit_sale`, `payment_received`, `mixed_entry`, `cash_sale`, `balance_query`, `summary_query`, `send_reminder`, `undo`, `confirm`, `cancel`, `navigate`, `set_voice`, `export_csv`, `pin_change_blocked`, `stock_add`, `stock_set`, `stock_untrack`, `low_stock_query`, `stock_unclear`, `broadcast_offer`, `change_ui_language`, `add_customer`, `unknown`.
 - Hinglish, plus Hindi and Tamil script **for words in the built-in lexicon**, including Devanagari and Tamil digits.
 - Mid-sentence corrections ("nahi", "matlab" and similar).
 - Customer matching by name, house number or tag ("doodh wale").
@@ -113,9 +125,11 @@ Voice is "live" (STT and TTS) only when `MOCK_MODE=false` **and** `SARVAM_API_KE
 - Voice stock updates and low-stock questions; voice offer preparation.
 - Thirteen categorized demo utterances from `/api/voice/presets` (Udhaar, Cash & Jama, Stock, Offers & Reminders, Q&A), run with a tap or loaded into the text box to edit. The simple, itemized and correction examples go straight to confirmation; separate examples show duplicate names and a new customer. A correction spoken without a customer reads back what was understood, asks whose khata it is and saves nothing.
 - Voice reply settings: female or male voice, and reply language Auto, English, Hindi or Tamil.
-- Hands-free yes/no on the confirmation pop-up, with tap buttons as fallback.
-- Voice commands for tabs, voice settings and CSV export. The PIN can never be changed by voice.
-- UI: start and end chimes, a 15-second recording timer, three tappable example chips, a demo selector, a text input, and a floating mic on the other tabs.
+- Hands-free yes/no on the confirmation pop-up, and hands-free Add Customer, new-customer and which-customer pop-ups, with tap buttons as fallback.
+- Every response carries `source`: `deterministic`, or the LLM model name when its route was used.
+- Voice commands for tabs, voice settings, screen language, adding a customer and CSV export. The PIN can never be changed by voice.
+- UI: start and end chimes, a 15-second recording timer, three tappable example chips, a demo selector, a text input, and a floating mic on the other tabs. When `mock_mode` is `false`, the chips and demo selector sit behind a collapsed **Sample commands** link.
+- **Display Language** (Hinglish, English, Hindi, Tamil): screen labels, hints and input placeholders, stored in the browser (`bolpe_ui_lang`) and independent of the voice settings. Customer and item names, ledger descriptions, server messages and most pop-up notices are not translated.
 
 ### Ledger & accounting
 
@@ -147,7 +161,7 @@ Voice is "live" (STT and TTS) only when `MOCK_MODE=false` **and** `SARVAM_API_KE
 - Doorstep collection view and phone entry by typing or browser voice input.
 - WhatsApp reminder preview (from the list or by voice, including after choosing between matching names), "Mark Sent" and a "Reminded X days ago" badge.
 - Item rate and cost editor.
-- Create and update APIs. In the UI, new customers are created through the voice or text flow, and the only profile edit is adding a missing phone number. House number and doorstep flag have no UI editor.
+- Create and update APIs. In the UI, new customers are created through an udhaar entry or the **Add Customer** form (button or voice), and the only profile edit is adding a missing phone number. House number and doorstep flag have no UI editor. The form does not warn about a duplicate name.
 
 ### Analytics
 
@@ -183,7 +197,7 @@ Seeded on first start, when no shop exists: the fictional *Lakshmi Kirana & Gene
 - In demo mode, `edge-tts` sends each spoken sentence, which can include customer names and balances, to Microsoft. `NEURAL_TTS_ENABLED=false` stops it; the browser's voice is used, which for some browser voices is itself an online vendor service. `/api/voice/speak` is unauthenticated, so anyone who can reach the server can use it to synthesize text.
 - The API endpoints that trigger Sarvam or OpenAI calls are unauthenticated too: anyone who can reach the server can use up the day's allowance. The cap limits request count, not money, and a single request's cost varies.
 - When the cap is reached in live mode, spoken text goes to Microsoft via `edge-tts` instead of Sarvam, unless `NEURAL_TTS_ENABLED=false`.
-- In live LLM mode, an overdue tip can include a customer's name. An LLM rewrite of an unrecognised command sends the command text to the provider.
+- In live mode, most command text, with the names and amounts in it, goes to the LLM provider, and all main-mic audio goes to Sarvam. See [Live-mode privacy](#48-live-mode-privacy).
 
 **Voice**
 
@@ -191,11 +205,14 @@ Seeded on first start, when no shop exists: the fictional *Lakshmi Kirana & Gene
 - Tamil input is understood, but there is no Tamil reply phrasing: with Tamil replies, most prompts are spoken in English. Business Q&A answers stay in Hinglish in every language.
 - `edge-tts` relies on an unofficial online service that may change or become unavailable. A slow response (over 3 seconds) falls back to the browser voice for that sentence. Spoken prompts typically start about 1–2 seconds later than a browser voice would, which also delays hands-free listening. If the browser blocks audio playback, its own voice is used.
 - For the browser fallback, which voices exist depends on the device. Gender is guessed from the voice's name; if no matching voice is installed, the pitch is adjusted instead. With no Indian voice installed, the browser's default is used.
-- Hands-free listening applies to the confirmation pop-up only. Starting a command still needs a tap. A clear yes saves immediately, so a bystander saying "haan" or "ok" while the pop-up is listening would confirm it (undo is available for 10 seconds).
+- Starting a command still needs a tap. In a listening pop-up, a clear yes saves immediately, so a bystander saying "haan" or "ok" would confirm it. Ledger entries can be undone for 10 seconds; a customer added by voice has no undo.
+- Pop-up replies use the browser's recognition in both modes, not Sarvam. A spoken name or number can be misheard; check the fields. The amount pop-up ("Rate save nahi hai") is still filled by hand.
+- Silence auto-stop works from loudness alone and has only been tested with simulated levels. In loud or changing noise it may stop late, early or not at all; tapping and the 15-second limit still work.
 - The parser is rule-based with a limited vocabulary. Check the confirmation pop-up.
 - Live STT results are assigned a fixed confidence of 0.9, so the low-confidence `retry` and amber highlighting do not trigger from live audio quality.
 - Highlighting is per utterance: below 0.8 confidence, all amounts turn amber.
-- The 2.5-second limit applies to **each** upstream call. Chained calls (STT, then an LLM call, with TTS requested separately) can exceed 3 seconds in total.
+- Live limits apply to **each** upstream call: 7 s for speech-to-text and LLM calls, 8 s for Sarvam speech. In the worst case a command waits 14 s for its answer (21 s for a business question) and up to 8 s more for audio, while the screen shows only a waiting state. Four calls can be in flight at once; on a slow network, further calls wait within their own limit.
+- `/v2/chat/completions` and these timeouts have not been tried against the real service. Sarvam documents `reasoning_effort: null` for `sarvam-105b` on `/v1` only; if `/v2` ignores it, replies may be slow or empty (the app allows 1024 tokens, then falls back).
 - Saying "undo" runs the undo immediately, without a second confirmation.
 
 **Stock**
@@ -208,7 +225,8 @@ Seeded on first start, when no shop exists: the fictional *Lakshmi Kirana & Gene
 
 **Accuracy guards**
 
-- The LLM command rewrite is not number-checked. The confirmation pop-up, which shows the original words, is the safeguard for ledger entries.
+- When the parser cannot read a money command, an accepted LLM rewrite has its amounts and quantities checked against spoken numbers, but **not** the item or whether it is udhaar or jama. For speech in Hindi or Tamil script, a new or matched customer name from the rewrite is not checked either. The confirmation pop-up, which shows the original words, is the safeguard.
+- A tab switch or voice-setting change chosen by the LLM applies without confirmation.
 - The business-answer check only requires that every **digit sequence** in the LLM's reply appears somewhere in the supplied facts. It does not detect values attached to the wrong label, numbers written as words, or advice without numbers. Treat live LLM phrasing as unverified. Demo-mode template answers do not have this risk.
 
 ---
@@ -218,7 +236,7 @@ Seeded on first start, when no shop exists: the fictional *Lakshmi Kirana & Gene
 ### 3.1 Voice utterance to ledger entry
 
 ```
-idle ─► listening ─► POST /api/voice/process (or /process-audio)
+idle ─► listening ─► POST /api/voice/process (or /parse, /process-audio)
                          │
         ┌────────────────┼──────────────┬────────────────┬──────────────────┐
       retry        disambiguate    new_customer     needs_amount          ready
@@ -237,10 +255,10 @@ idle ─► listening ─► POST /api/voice/process (or /process-audio)
 
 **1. Capture.** Tapping **बोलिए / Speak** plays a chime and starts a 15-second countdown.
 - *Demo:* browser speech recognition produces text and a confidence value, which go to `/api/voice/process`.
-- *Live:* `MediaRecorder` audio goes to `/api/voice/process-audio`. The server rejects clips over 2 MB or longer than 15 seconds (with 0.5 s tolerance). WAV length is measured from the file; for other formats the client's declared duration is used. If STT fails, the response is `retry` with a text fallback.
+- *Live:* recording stops after about 2.2 s of quiet once speech has started (Web Audio loudness detection), on a second tap, or at 15 s. `MediaRecorder` audio goes to `/api/voice/process-audio`. The server rejects clips over 2 MB or longer than 15 seconds (with 0.5 s tolerance). WAV length is measured from the file; for other formats the client's declared duration is used. If STT fails, the response is `retry` with a text fallback.
 - Typed text, chips and presets skip straight to `/api/voice/process`.
 
-**2. Parse.** The parser normalizes the text, splits it into segments, applies corrections, converts quantities and finds matching customers. Intent comes from keywords and the extracted lines.
+**2. Parse.** In live mode the [intent router](#310-live-intent-routing) then decides whether to use the LLM's reading. The parser normalizes the text, splits it into segments, applies corrections, converts quantities and finds matching customers. Intent comes from keywords and the extracted lines.
 
 **3. Draft.** For the four ledger intents (including `cash_sale`), a `pending_entries` row is stored with a new server-generated `idempotency_key`. A low-confidence command returns `retry` before any draft is created. Drafts expire after 30 minutes. Whenever a draft becomes `ready`, the previewed line amounts, and the saved rate behind any rate-derived amount, are snapshotted in its `draft_json`. A reminder that needs disambiguation also stores a draft; it holds only the intent and candidate IDs and can never be committed. Spoken transcripts are not stored.
 
@@ -249,7 +267,7 @@ idle ─► listening ─► POST /api/voice/process (or /process-audio)
 | Status | When | How it is resolved |
 | --- | --- | --- |
 | `retry` | Confidence below 0.65, empty input, or no customer can be identified | Speak or type again |
-| `disambiguate` | Several customers match, e.g. "Ramesh Gupta (B-12) ya Ramesh Yadav (doodh)?" | Tap a name; `/resolve` with `customer_id` |
+| `disambiguate` | Several customers match, e.g. "Ramesh Gupta (B-12) ya Ramesh Yadav (doodh)?" | Say or tap a name; `/resolve` with `customer_id` |
 | `new_customer` | A name that matches nobody | `/resolve` with `create_customer` and an optional phone |
 | `needs_amount` | An item has no saved rate and no amount was said | Enter rupees; `/resolve` with `amounts` |
 | `ready` | Customer and all amounts are known | Confirmation pop-up |
@@ -293,11 +311,23 @@ A command is recognised only if every word belongs to that command's vocabulary,
 | "Male voice lagao", "Female voice chuno" | Save the reply voice |
 | "Speak in English", "Switch to Hindi", "Switch to Tamil" | Save the reply language |
 | "CSV export karo" | Open the PIN pop-up, then download. A recently entered PIN is not reused, and `/api/export/csv` still verifies it |
+| "Screen Hindi mein karo", "Display language English karo", "App Tamil mein dikhao" | `change_ui_language`: switch the screen text and confirm aloud in that language. Voice settings are not changed. A screen word (screen, display, app, UI) is required, so "Switch to Hindi" stays a voice setting |
+| "Naya customer jodo", "Add new customer" | `add_customer`: open the Add Customer form. The command itself saves nothing |
 | Anything asking to change the PIN | Refused. No draft is created and no digits are repeated back |
 
 Low-confidence commands return `retry` and change nothing. Voice settings are not PIN-protected. On tabs other than Home, the floating mic returns to Home and starts listening.
 
 **Reply language.** Each voice response carries `reply_language`, `voice_gender` and `speech_text`. With Auto, Tamil script gives `ta-IN`, Devanagari or recognised Hinglish words give `hi-IN`, and anything else gives `en-IN`. The on-screen `prompt` stays in Hinglish.
+
+**Hands-free forms.** Each question is spoken through `speakText()`, and listening starts only after it ends. Typing, tapping or closing the pop-up cancels any pending reply. An unclear answer repeats the question at most twice, then waits.
+
+| Pop-up | Flow |
+| --- | --- |
+| Add Customer (`AddCustomerSheet.jsx`) | Name → mobile or "skip" → "Save karein?". Saves with `POST /api/customers` only after a spoken yes (confidence 0.65 or more, classified by `/api/voice/confirm-reply`) or a tap. Names and numbers are heard with `en-IN` recognition |
+| New customer in a ledger draft | "…Naya customer jodein?" with the mobile question: a number or "skip" calls `/resolve`, which leads to the usual "Confirm karein?"; "nahi" or "cancel" drops the draft |
+| Which customer? | `/api/voice/choose` matches surname, tag, house number or position. It writes nothing; an ambiguous or negated answer chooses nobody |
+
+Spoken form questions are Hinglish, or English when the reply language is English or Tamil.
 
 ### 3.4 Stock
 
@@ -370,6 +400,21 @@ question ─► parser: period + topics ─► SQL metrics ─► formatted fact
 5. Item figures are all-time, and the answer says "ab tak" ("so far"). When the period has cash sales, a sales answer also gives cash and total sales.
 
 Balance questions ("Ramesh Gupta ka kitna baaki hai") are a separate `balance_query` answered directly from the stored balance, without an LLM phrasing call.
+
+### 3.10 Live intent routing
+
+`intent_router.py` runs only when `MOCK_MODE=false` and the chosen LLM provider has a key.
+
+1. **The parser goes first.** `navigate`, `change_ui_language`, `set_voice`, `add_customer`, `export_csv`, `pin_change_blocked`, `confirm`, `cancel` and `undo` are final. The LLM is not called for these, for text in which the parser finds the word "pin", or for empty or low-confidence speech.
+2. **The LLM routes the rest** with JSON mode. Its intents are `navigate`, `change_ui_language`, `change_voice`, `record_udhaar`, `record_cash`, `record_payment`, `stock_update`, `stock_query`, `send_reminder`, `broadcast_offer`, `business_qa`, `add_customer` and `unknown`, with an optional Hinglish rewrite that the same parser reads.
+3. **Guards:**
+   - A complete money or stock reading by the parser is never replaced.
+   - Amounts and quantities are computed by the parser. In an accepted rewrite, each must match its own spoken number.
+   - If the parser matched customers, a rewrite cannot narrow or replace them, so "Ramesh" still asks which Ramesh.
+   - Stock changes come only from the parser's reading of the original words; an LLM `stock_update` otherwise returns `stock_unclear`.
+   - It cannot trigger undo, confirm, export or PIN actions. A customer name it supplies must have been heard (not checked for Hindi or Tamil script) and cannot be an app word such as "Analytics".
+   - Invalid or unknown replies, errors and timeouts keep the parser's result.
+4. **`source`** in the response is the model name when the LLM's route was used or agreed with, and `deterministic` otherwise. The counters `llm_rescues` and `llm_routes_overruled` appear in `/api/metrics`.
 
 ---
 
@@ -459,17 +504,17 @@ Ledger rows and the balance stay. The customer disappears from lists, search and
 | Call | Endpoint | Request |
 | --- | --- | --- |
 | Speech-to-text | `POST https://api.sarvam.ai/speech-to-text` | Multipart `file`, `model`, `language_code` |
-| Chat | `POST https://api.sarvam.ai/v1/chat/completions` | JSON mode, `temperature: 0`, `reasoning_effort: null` |
+| Chat (routing and phrasing) | `POST https://api.sarvam.ai/v2/chat/completions` | JSON mode, `temperature: 0`, `reasoning_effort: null`, `max_tokens: 1024` |
 | Text-to-speech | `POST https://api.sarvam.ai/text-to-speech` | `text`, `language_code`, `model`, `speaker` (`priya` or `shubh`) |
 | Demo text-to-speech | Microsoft's online service, via `edge-tts` | Text and a neural voice name |
 
-Sarvam calls use the `api-subscription-key` header. With `LLM_PROVIDER=openai`, chat goes to OpenAI with a Bearer token and without `reasoning_effort`. Each Sarvam or LLM call has a 2.5-second deadline; timeouts and errors fall back to browser speech, text input or the template.
+Sarvam calls use the `api-subscription-key` header. With `LLM_PROVIDER=openai`, chat goes to OpenAI with a Bearer token and without `reasoning_effort`. Speech-to-text and LLM calls have a 7-second deadline each and Sarvam text-to-speech has 8 seconds; the app waits up to 9.5 seconds for audio. Timeouts and errors fall back to the parser, the template, browser speech or text input. A browser recording's codec suffix is removed from its content type before upload.
 
 **Daily cap.** Every Sarvam or OpenAI request first reserves a slot in `api_usage` (one row per shop per IST day) inside a `BEGIN IMMEDIATE` transaction, so concurrent requests cannot exceed `LIVE_API_DAILY_LIMIT`. Reservations count even if the request then fails; blocked ones are not counted. If the count cannot be recorded, a capped request is not made. The count survives restarts and Fresh Shop Reset. One warning per day is logged when the limit is reached.
 
 | Once capped | Behaviour |
 | --- | --- |
-| Command rewrite | Skipped; the deterministic parser's result stands |
+| Intent routing | Skipped; the deterministic parser's result stands |
 | Business answer | SQL template |
 | Speech-to-text | No upload; `retry` with `live_limit_reached: true` |
 | Text-to-speech | `edge-tts` (or browser fallback if disabled or unavailable) |
@@ -482,6 +527,20 @@ The UI reloads health when a response carries `live_limit_reached`. If it has no
 The voice pipeline's failure logs record the operation and HTTP status or error type, not keys, transcripts or response bodies. uvicorn's access log records request URLs, which includes customer search text (`?q=`).
 
 `/api/metrics` returns in-memory counters and average voice latency. They reset on restart.
+
+### 4.8 Live-mode privacy
+
+| Data | Recipient | When |
+| --- | --- | --- |
+| Main-mic audio, including anything said in it (a PIN or phone number too) | Sarvam speech-to-text | Every live recording, before the words are known |
+| Command text, typed or transcribed | LLM provider (Sarvam or OpenAI) | Every command except those in step 1 of [routing](#310-live-intent-routing). Names, amounts and any numbers in the text are included |
+| Pre-computed business figures; the tip can name an overdue customer | LLM provider | `summary_query` phrasing |
+| Text of spoken replies and questions: names, amounts, balances (the app does not read mobile numbers back) | Sarvam text-to-speech; Microsoft through `edge-tts` after the daily limit | Whenever the app speaks |
+| Pop-up replies: yes / no, which customer, a new customer's name and mobile | The browser's speech recognition, which may use its vendor's online service. The text then goes only to the BolPe server | Both live and demo mode |
+
+The PIN exclusion covers the LLM only, and relies on the word "pin" being recognised: four digits said without that word are treated as ordinary speech. The server stores no transcripts and does not log speech.
+
+`MOCK_MODE=true` stops all Sarvam and OpenAI calls. `LLM_PROVIDER=openai` with a blank `OPENAI_API_KEY` keeps Sarvam voice while sending nothing to a language model.
 
 ---
 
@@ -496,11 +555,13 @@ The voice pipeline's failure logs record the operation and HTTP status or error 
 | GET | `/api/health` | | Status, `voice_mode`, `mock_mode`; `live_limit_reached` when capped |
 | GET | `/api/voice/capabilities` | | Voice mode, limits, languages, live model IDs |
 | GET | `/api/voice/presets` | | Demo utterances |
-| POST | `/api/voice/process` | | Interpret text; may create a draft |
+| POST | `/api/voice/process` | | Interpret text; may create a draft. The response includes `source` and, for screen language, `ui_language` |
+| POST | `/api/voice/parse` | | Same as `/api/voice/process` |
 | POST | `/api/voice/process-audio` | | Check audio, transcribe (live), interpret |
 | POST | `/api/voice/resolve` | | Supply a customer, new-customer details or amounts; refresh a preview; resolve a reminder choice |
 | POST | `/api/voice/speak` | | Sarvam (live) or `edge-tts` (demo) audio, or a browser-fallback signal |
 | POST | `/api/voice/confirm-reply` | | Classify a spoken yes/no; writes nothing |
+| POST | `/api/voice/choose` | | Match a spoken answer to one of the offered customers; writes nothing |
 | GET | `/api/ledger` | | Recent entries (`customer_id`, `limit`) |
 | POST | `/api/ledger/cash-draft` | | Preview a manual cash sale |
 | POST | `/api/ledger/commit` | | Commit a draft (idempotent) |
@@ -534,7 +595,7 @@ npm --prefix frontend run build   # otherwise the static-file tests are skipped
 pytest -q
 ```
 
-The suite has **341 tests** (counting parameterized cases) in `tests/test_bolpe.py`. Database tests use a fresh temporary SQLite file, guards block real `httpx` and `aiohttp` calls, and the neural voice is simulated. Tests lower the bcrypt cost for speed.
+The suite has **423 tests** (counting parameterized cases) in `tests/test_bolpe.py`. Database tests use a fresh temporary SQLite file, guards block real `httpx` and `aiohttp` calls, and the neural voice is simulated. Tests lower the bcrypt cost for speed.
 
 | Area | Tests | What is verified |
 | --- | :---: | --- |
@@ -547,7 +608,7 @@ The suite has **341 tests** (counting parameterized cases) in `tests/test_bolpe.
 | PWA and routing | 15 | Built SPA and PWA files; real PNG sizes; 404 for missing files; SPA fallback |
 | Business Q&A (demo) | 6 | Four sample questions; answers reflect new entries; template numbers come from the facts |
 | Business Q&A (live, mocked) | 9 | Facts-only LLM payload; three replies with unsupplied numbers rejected; fallback on HTTP 500, timeout, bad JSON, empty content and network error |
-| STT, TTS, LLM rewrite (live, mocked) | 6 | Request format; STT and TTS fallback; 15-second rejection before upload; LLM rewrite of an unrecognised command |
+| STT, TTS, router rescue (live, mocked) | 6 | Request format; STT and TTS fallback; 15-second rejection before upload; `/v2` routing of a command the parser cannot read |
 | Preview amount lock | 6 | Raising, lowering or removing a rate blocks commit until re-previewed, including drafts made ready through `/resolve`; unrelated and explicit amounts still commit; replay is unaffected |
 | Draft scrubbing | 2 | Committed, pending, cancelled and targeted drafts are scrubbed; unrelated drafts are kept; scrubbed drafts cannot recreate a customer; refused deletes change nothing |
 | Voice reminder disambiguation | 2 | Intent survives `/resolve`; no-phone case; invalid choices rejected; a reminder draft cannot be committed |
@@ -570,6 +631,13 @@ The suite has **341 tests** (counting parameterized cases) in `tests/test_bolpe.
 | Item discount offers | 23 | Voice item and discount extraction; messages for every template; validation; single-customer speech is not broadcast |
 | Live API daily cap | 21 | Fallback for each kind of call with nothing sent upstream; one warning without secrets; restart and reset persistence; IST midnight; failed calls count; unlimited; concurrency; OpenAI; privacy switch; setting parsing and shipped defaults |
 
+| Screen language and app commands | 21 | `change_ui_language` in Hinglish, English and native script without touching voice settings; voice-language commands stay separate; navigation is never a new customer; add-customer commands write nothing; native-script placeholder examples parse |
+| Live intent router (mocked) | 44 | App commands beat the LLM and are not sent to it; `source` attribution and `/parse`; changed, invented or reused numbers refused; same-name customers not narrowed; no stock, undo, confirm or export from the LLM; malformed replies; PIN speech not sent to the LLM |
+| Live speech and audio | 4 | 8 s speech and 7 s other limits; the app waits longer than the server; only `voice.js` uses browser speech; bare audio content type |
+| Spoken customer choice | 13 | Surname, tag, house, native script and position; ambiguous or negated answers choose nobody; writes nothing |
+
 Several live-mode tests also check that a fake API key, and where relevant the spoken or generated text, do not appear in captured logs.
+
+**Browser checks (not in the repository).** During development, 61 headless Chrome checks passed against a temporary database, with speech recognition, speech output, the microphone and its loudness simulated, and live mode faked by intercepting requests. They covered the main UI flows, Display Language layout at 390 and 360 px, hands-free forms, screen language by voice, the Sample commands link and silence auto-stop. The harness is not committed, so they cannot be rerun from this repository.
 
 **Not covered by the suite:** React UI behaviour (including the hands-free timing), real microphones, installed voices and browsers, the Docker build and runtime, and real Sarvam or OpenAI responses. Tests for the accuracy check cover unsupplied digits only, not the gaps described under [Accuracy guards](#current-limitations).

@@ -2,9 +2,10 @@
 
 * `parse_utterance` is a pure, deterministic Hinglish / Hindi / Tamil parser (MOCK_MODE and
   the first pass in live mode). All quantity and money math happens here in Python.
-* `transcribe`, `llm_normalize`, `synthesize` are Sarvam (or OpenAI LLM) hooks. Each call is
-  capped at UPSTREAM_TIMEOUT_SECONDS and returns None on any failure so callers fall back to
-  browser speech / text input. They never run when MOCK_MODE=true or keys are blank.
+* `transcribe`, `llm_route`, `synthesize` are Sarvam (or OpenAI LLM) hooks. Each call is capped
+  (UPSTREAM_TIMEOUT_SECONDS; TTS_TIMEOUT_SECONDS for speech) and returns None on any failure so
+  callers fall back to the parser, browser speech or text input. They never run when
+  MOCK_MODE=true or keys are blank. `app.intent_router` decides how far to trust the LLM.
 * Nothing here logs transcripts, audio, or keys.
 """
 
@@ -31,13 +32,14 @@ log = logging.getLogger("bolpe.voice")
 RETRY_PROMPT = "Awaaz saaf nahi aayi, dobara boliye"
 CONFIRM_PROMPT = "Confirm karein?"
 LEDGER_INTENTS = frozenset({"credit_sale", "payment_received", "mixed_entry", "cash_sale"})
-COMMAND_INTENTS = frozenset({"navigate", "set_voice", "export_csv", "pin_change_blocked"})
+COMMAND_INTENTS = frozenset(
+    {"navigate", "set_voice", "change_ui_language", "add_customer", "export_csv", "pin_change_blocked"})
 STOCK_INTENTS = frozenset({"stock_add", "stock_set", "stock_untrack", "low_stock_query", "stock_unclear"})
 INTENTS = (
     "credit_sale", "payment_received", "mixed_entry", "cash_sale", "balance_query", "summary_query",
     "send_reminder", "undo", "confirm", "cancel", "navigate", "set_voice", "export_csv",
     "pin_change_blocked", "stock_add", "stock_set", "stock_untrack", "low_stock_query",
-    "stock_unclear", "broadcast_offer", "unknown",
+    "stock_unclear", "broadcast_offer", "change_ui_language", "add_customer", "unknown",
 )
 # Female / male Sarvam speakers (valid for bulbul:v3)
 TTS_SPEAKERS = {"female": "priya", "male": "shubh"}
@@ -120,6 +122,11 @@ _NATIVE = {
     "जोड़ो": "jodo", "ऑफर": "offer", "ऑफ़र": "offer", "छूट": "chhoot", "सबको": "sabko",
     "बनाओ": "banao", "दिवाली": "diwali", "दीवाली": "diwali", "होली": "holi", "प्रतिशत": "percent",
     "सेट": "set", "ऐड": "add", "एड": "add", "पर": "par", "ऑफ": "off", "डिस्काउंट": "discount",
+    # Screen language and new customers
+    "स्क्रीन": "screen", "डिस्प्ले": "display", "ऐप": "app", "एप": "app", "भाषा": "bhasha",
+    "हिंग्लिश": "hinglish", "करें": "karo", "नया": "naya", "जोड़ें": "jodo", "ஸ்கிரீன்": "screen",
+    "திரை": "screen", "ஆப்": "app", "மொழி": "bhasha", "தமிழ்": "tamil", "ஆங்கிலம்": "english",
+    "இந்தி": "hindi", "காட்டு": "dikhao", "மாற்று": "badlo",
 }
 _LEXICON = {unicodedata.normalize("NFC", k): v for k, v in _NATIVE.items()}
 _STEMS = sorted((k for k in _LEXICON if len(k) >= 3), key=len, reverse=True)
@@ -271,6 +278,40 @@ def romanize(text: str) -> list[str]:
 def confirm_reply(text: str) -> str:
     """Classify a spoken answer to the confirmation pop-up: confirm / cancel / unclear."""
     return voice_commands.classify_reply(romanize(text))
+
+
+_ORDINALS = {"pehla": 0, "pehle": 0, "pahla": 0, "first": 0, "dusra": 1, "doosra": 1, "dusre": 1, "second": 1,
+             "teesra": 2, "tisra": 2, "third": 2}
+
+
+def choose_customer(text: str, options: list[dict]) -> dict:
+    """Match a spoken choice to exactly one of the offered customers, in the order shown.
+
+    Anything ambiguous or negated is "unclear", so the pop-up keeps waiting.
+    """
+    tokens = romanize(text)
+    present = set(tokens) - {","}
+    normalized = _normalize_text(text)
+
+    def words(customer: dict) -> set[str]:
+        return set(_name_tokens(customer["name"])) | set(_name_tokens(customer.get("tag") or ""))
+
+    shared = set.intersection(*(words(c) for c in options)) if len(options) > 1 else set()
+    hits = [
+        customer for customer in options
+        if (present & (words(customer) - shared))
+        or ((pattern := _house_pattern(customer.get("house"))) and pattern.search(normalized))
+    ]
+    if not hits:
+        positions = {_ORDINALS[t] for t in present if t in _ORDINALS}
+        if len(positions) == 1 and (position := positions.pop()) < len(options):
+            hits = [options[position]]
+    negated = bool(present & voice_commands.NEGATIONS)
+    if len(hits) == 1 and not negated:
+        return {"decision": "chosen", "customer_id": hits[0]["id"]}
+    if not hits and voice_commands.classify_reply(tokens) == "cancel":
+        return {"decision": "cancel", "customer_id": None}
+    return {"decision": "unclear", "customer_id": None}
 
 
 def _house_pattern(house: str | None) -> re.Pattern | None:
@@ -840,7 +881,7 @@ def phrase_summary(metrics: dict, focus: dict) -> tuple[str, str]:
         return fallback, "template"
     metrics_module.incr("upstream_llm_calls")
     answer = _with_deadline(_chat_json, _SUMMARY_SYSTEM_PROMPT,
-                            json.dumps(facts, ensure_ascii=False), "answer", 600)
+                            json.dumps(facts, ensure_ascii=False), "answer", 1024)
     if not answer:
         return fallback, "template"
     if len(answer) > 400 or not is_grounded(answer, facts):
@@ -873,18 +914,34 @@ def audio_duration_seconds(audio: bytes, declared_ms: int | None) -> float | Non
 # Request shapes follow docs.sarvam.ai (read 2026-11-27):
 #   STT  POST /speech-to-text        multipart: file, model, language_code  -> {"transcript": ...}
 #   TTS  POST /text-to-speech        JSON: text, language_code, model       -> {"audios": [base64 wav]}
-#   Chat POST /v1/chat/completions   JSON: model, messages, response_format -> choices[0].message.content
+#   Chat POST /v2/chat/completions   JSON: model, messages, response_format -> choices[0].message.content
+#        (rechecked 2026-11-29: /v1 and /v2 both serve sarvam-105b; only the /v1 page documents
+#        reasoning_effort=null for it, so max_tokens leaves room in case reasoning stays on)
 # All use the `api-subscription-key` header. Keys and transcripts are never logged.
 
 _SARVAM_BASE = "https://api.sarvam.ai"
 _OPENAI_CHAT = "https://api.openai.com/v1/chat/completions"
 _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bolpe-upstream")
-_NORMALIZE_SYSTEM_PROMPT = (
-    "Rewrite the shopkeeper's spoken khata command (Hindi, Hinglish or Tamil) as ONE short romanized "
-    "Hinglish command, e.g. 'Ramesh Gupta ko 2 kilo cheeni udhaar, 300 rupaye jama'. Use 'udhaar' for "
-    "credit and 'jama' for payment received; for a cash purchase use 'cash sale'. Keep every name, item, quantity and amount exactly as spoken. "
-    'Never add or guess numbers, items or names. Reply with JSON only: {"command": "<command>"}'
+ROUTER_INTENTS = (
+    "navigate", "change_ui_language", "change_voice", "record_udhaar", "record_cash", "record_payment",
+    "stock_update", "stock_query", "send_reminder", "broadcast_offer", "business_qa", "add_customer",
 )
+_ROUTER_SYSTEM_PROMPT = (
+    "You route a kirana shopkeeper's spoken command (Hindi, Hinglish, Tamil or English) for a khata app. "
+    "Reply with one JSON object only. Keys: "
+    f'"intent": one of {", ".join(ROUTER_INTENTS)}, unknown. '
+    '"command": the same request as ONE short romanized Hinglish command, e.g. '
+    "'Ramesh Gupta ko 2 kilo cheeni udhaar' or 'Ramesh Gupta 300 rupaye jama' or 'cash sale 150'. "
+    'Add only when relevant: "tab": home, customers, analytics or settings (navigate); '
+    '"ui_language": hinglish, en, hi or ta (change_ui_language: the text on screen); '
+    '"voice_gender": female or male, and "preferred_language": auto, en-IN, hi-IN or ta-IN (change_voice: '
+    'the spoken voice); "customer_name" (add_customer). '
+    "Words such as Home, Customers, Analytics, Settings, Screen or App are never a customer name. "
+    "record_udhaar is credit given, record_payment is money received, record_cash is a sale paid in cash "
+    "with no account. Keep every name, item, quantity and amount exactly as spoken. Never add or guess "
+    "numbers, items or names. If unsure, use unknown."
+)
+_ROUTER_MAX_TOKENS = 1024
 
 
 def live_voice_enabled() -> bool:
@@ -905,12 +962,12 @@ def llm_available() -> bool:
     return bool(config.SARVAM_API_KEY)
 
 
-def _with_deadline(fn, *args):
+def _with_deadline(fn, *args, timeout: float | None = None):
     """Run an upstream call with a hard wall-clock cap; None on timeout or error."""
     future = _EXECUTOR.submit(fn, *args)
     name = getattr(fn, "__name__", "call")
     try:
-        return future.result(timeout=limits.UPSTREAM_TIMEOUT_SECONDS)
+        return future.result(timeout=timeout or limits.UPSTREAM_TIMEOUT_SECONDS)
     except FutureTimeout:
         metrics_module.incr("upstream_timeouts")
         log.warning("upstream call timed out (%s)", name)
@@ -923,8 +980,8 @@ def _with_deadline(fn, *args):
     return None
 
 
-def _client() -> httpx.Client:
-    return httpx.Client(timeout=limits.UPSTREAM_TIMEOUT_SECONDS)
+def _client(timeout: float | None = None) -> httpx.Client:
+    return httpx.Client(timeout=timeout or limits.UPSTREAM_TIMEOUT_SECONDS)
 
 
 def _sarvam_stt(audio: bytes, filename: str, content_type: str, language: str) -> tuple[str, float] | None:
@@ -933,7 +990,7 @@ def _sarvam_stt(audio: bytes, filename: str, content_type: str, language: str) -
             f"{_SARVAM_BASE}/speech-to-text",
             headers={"api-subscription-key": config.SARVAM_API_KEY},
             data={"model": config.SARVAM_STT_MODEL, "language_code": language},
-            files={"file": (filename, audio, content_type)},
+            files={"file": (filename, audio, content_type.split(";")[0].strip())},
         )
         response.raise_for_status()
         transcript = response.json().get("transcript")
@@ -942,8 +999,8 @@ def _sarvam_stt(audio: bytes, filename: str, content_type: str, language: str) -
     return transcript.strip()[:500], 0.9  # Sarvam STT returns no per-utterance confidence
 
 
-def _chat_json(system_prompt: str, user_content: str, key: str, max_tokens: int) -> str | None:
-    """One chat completion in JSON mode; returns the string at `key`, or None."""
+def _chat_object(system_prompt: str, user_content: str, max_tokens: int) -> dict | None:
+    """One chat completion in JSON mode; returns the parsed object, or None."""
     payload = {
         "model": config.LLM_MODEL,
         "temperature": 0,
@@ -954,7 +1011,7 @@ def _chat_json(system_prompt: str, user_content: str, key: str, max_tokens: int)
     if config.LLM_PROVIDER.lower() == "openai":
         url, headers = _OPENAI_CHAT, {"Authorization": f"Bearer {config.OPENAI_API_KEY}"}
     else:
-        url, headers = f"{_SARVAM_BASE}/v1/chat/completions", {"api-subscription-key": config.SARVAM_API_KEY}
+        url, headers = f"{_SARVAM_BASE}/v2/chat/completions", {"api-subscription-key": config.SARVAM_API_KEY}
         # sarvam-105b reasons by default and reasoning tokens count against max_tokens;
         # a phrasing task needs none, and leaving it on can return empty content.
         payload["reasoning_effort"] = None
@@ -964,12 +1021,18 @@ def _chat_json(system_prompt: str, user_content: str, key: str, max_tokens: int)
         content = response.json()["choices"][0]["message"].get("content") or ""
     content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
     content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content)
-    value = json.loads(content).get(key) if content else None
+    value = json.loads(content) if content else None
+    return value if isinstance(value, dict) else None
+
+
+def _chat_json(system_prompt: str, user_content: str, key: str, max_tokens: int) -> str | None:
+    """Like `_chat_object`, returning only the string at `key`."""
+    value = (_chat_object(system_prompt, user_content, max_tokens) or {}).get(key)
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 def _sarvam_tts(text: str, language: str, speaker: str) -> str | None:
-    with _client() as client:
+    with _client(limits.TTS_TIMEOUT_SECONDS) as client:
         response = client.post(
             f"{_SARVAM_BASE}/text-to-speech",
             headers={"api-subscription-key": config.SARVAM_API_KEY},
@@ -988,16 +1051,17 @@ def transcribe(audio: bytes, filename: str, content_type: str, language: str) ->
     return _with_deadline(_sarvam_stt, audio, filename or "voice.webm", content_type or "audio/webm", language)
 
 
-def llm_normalize(text: str) -> str | None:
+def llm_route(text: str) -> dict | None:
+    """The live LLM's reading of one utterance. Untrusted: `intent_router` validates it."""
     if not llm_available() or not api_usage.reserve():
         return None
     metrics_module.incr("upstream_llm_calls")
-    command = _with_deadline(_chat_json, _NORMALIZE_SYSTEM_PROMPT, text, "command", 300)
-    return command[:300] if command else None
+    return _with_deadline(_chat_object, _ROUTER_SYSTEM_PROMPT, text, _ROUTER_MAX_TOKENS)
 
 
 def synthesize(text: str, language: str, voice_gender: str = "female") -> str | None:
     if not live_voice_enabled() or not api_usage.reserve():
         return None
     metrics_module.incr("upstream_tts_calls")
-    return _with_deadline(_sarvam_tts, text, language, TTS_SPEAKERS[voice_gender])
+    return _with_deadline(_sarvam_tts, text, language, TTS_SPEAKERS[voice_gender],
+                          timeout=limits.TTS_TIMEOUT_SECONDS)

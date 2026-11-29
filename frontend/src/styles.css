@@ -492,6 +492,14 @@ input:focus, select:focus { border-color: var(--green); outline: none; box-shado
 .setting-block > p:last-child { margin-bottom: 0; }
 .setting-block.danger-zone { border: 1px solid #E8B4AE; border-radius: 12px; padding: 12px; background: rgba(248, 227, 224, 0.35); }
 .setting-block.danger-zone h3 { color: var(--crimson); }
+.settings .btn { max-width: 100%; white-space: normal; text-align: center; line-height: 1.35; }
+.add-customer-btn { margin-bottom: 12px; }
+.field.asking input { border-color: var(--green); box-shadow: 0 0 0 2px rgba(52, 75, 56, 0.18); }
+.voice-again { margin-top: 10px; }
+.samples { margin-top: 2px; text-align: center; }
+.samples > summary { cursor: pointer; padding: 8px; font-size: 0.8rem; color: var(--muted); text-decoration: underline; list-style: none; }
+.samples > summary::-webkit-details-marker { display: none; }
+.samples[open] { text-align: left; }
 .display-seg button { flex: 1; min-height: 40px; padding: 5px 4px; font-size: 0.86rem; }
 
 /* Aligned rupee figures */

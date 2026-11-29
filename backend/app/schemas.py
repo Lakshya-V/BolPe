@@ -49,6 +49,10 @@ class ReplyRequest(StrictModel):
     text: str = Field(min_length=1, max_length=200)
 
 
+class ChooseRequest(ReplyRequest):
+    customer_ids: list[Annotated[int, Field(gt=0)]] = Field(min_length=1, max_length=10)
+
+
 class CashDraftRequest(StrictModel):
     item_id: int | None = Field(default=None, gt=0)
     quantity_milli: int | None = Field(default=None, gt=0, le=MAX_QUANTITY_MILLI)

@@ -3,7 +3,8 @@
 DEFAULT_SHOP_ID = 1
 
 # Voice (see .claude/skills/sarvam-voice/SKILL.md)
-UPSTREAM_TIMEOUT_SECONDS = 2.5
+UPSTREAM_TIMEOUT_SECONDS = 7.0  # per speech-to-text or LLM call; live networks are often slower than 2.5 s
+TTS_TIMEOUT_SECONDS = 8.0  # bulbul:v3 needs longer for long replies; voice.js waits a little longer
 MAX_RECORDING_SECONDS = 15
 MAX_AUDIO_BYTES = 2 * 1024 * 1024
 RETRY_CONFIDENCE = 0.65

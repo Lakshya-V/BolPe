@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errorText } from "../api.js";
+import AddCustomerSheet from "../components/AddCustomerSheet.jsx";
 import CashSaleSheet from "../components/CashSaleSheet.jsx";
 import PresetDrawer from "../components/PresetDrawer.jsx";
 import SpeakingWave from "../components/SpeakingWave.jsx";
@@ -10,7 +11,7 @@ import { exportCsv } from "../exportCsv.js";
 import { useUi } from "../i18n/UiLanguage.jsx";
 import { rupees, timeAgo } from "../format.js";
 import {
-  MAX_SECONDS, chime, listenOnce, recognitionLanguage, recognitionSupported, recordAudio, recordingSupported, speak,
+  MAX_SECONDS, chime, listenOnce, recognitionLanguage, recognitionSupported, recordAudio, recordingSupported, speakText,
   stopSpeaking,
 } from "../voice.js";
 
@@ -22,7 +23,7 @@ export default function Home({
   health, settings, refreshKey, refresh, notify, goTo, withPin, forgetPin, voiceRequest, onVoiceRequestHandled,
   openOffer,
 }) {
-  const { t } = useUi();
+  const { t, setLang } = useUi();
   const [summary, setSummary] = useState(null);
   const [recent, setRecent] = useState([]);
   const [freshIds, setFreshIds] = useState(() => new Set()); // rows saved or undone just now
@@ -34,6 +35,7 @@ export default function Home({
   const [flow, setFlow] = useState(null);
   const [undo, setUndo] = useState(null);
   const [cashOpen, setCashOpen] = useState(false);
+  const [adding, setAdding] = useState(null); // {name, voice} from a spoken "add customer"
   const handledRequest = useRef(null);
   const listenLang = recognitionLanguage(settings);
   const capture = useRef(null);
@@ -76,9 +78,8 @@ export default function Home({
     return () => clearInterval(timer);
   }, [phase]);
 
-  const say = (result) => speak(result.speech_text || result.prompt, {
-    lang: result.reply_language || "hi-IN", gender: result.voice_gender || "female", live,
-  });
+  const voiceOf = (result) => ({ lang: result.reply_language || "hi-IN", gender: result.voice_gender || "female" });
+  const say = (result) => speakText(result.speech_text || result.prompt, voiceOf(result));
 
   async function voiceExport() {
     forgetPin(); // a spoken export must never reuse a recently typed PIN
@@ -96,6 +97,16 @@ export default function Home({
     if (POPUP_STATUSES.has(result.status)) {
       setFlow({ result, transcript });
       if (result.stock_updates?.length) refresh();
+      return;
+    }
+    if (result.intent === "add_customer") {
+      setAdding({ name: result.new_customer_name, voice: voiceOf(result) }); // the form asks aloud itself
+      return;
+    }
+    if (result.intent === "change_ui_language" && result.ui_language) {
+      setLang(result.ui_language);
+      notify(result.prompt);
+      say(result);
       return;
     }
     if (result.intent === "undo" && result.undo_group_id) {
@@ -197,7 +208,7 @@ export default function Home({
     const hindi = result.reply_language === "hi-IN";
     const advance = Boolean(result.advance_warning);
     const done = hindi ? (advance ? "Advance ke saath likh diya" : "Likh diya") : advance ? "Saved with advance" : "Saved";
-    speak(done, { lang: result.reply_language, gender: result.voice_gender, live });
+    speakText(done, voiceOf(result));
     refresh();
   }
 
@@ -217,12 +228,25 @@ export default function Home({
   }
 
   const chips = CHIP_IDS.map((id) => presets.find((p) => p.id === id)).filter(Boolean);
+  const production = health?.mock_mode === false; // live mode keeps the test commands out of the way
   const runPreset = (preset) => submitText(preset.text, preset.confidence);
   function editPreset(preset) {
     setText(preset.text);
     inputRef.current?.focus();
     inputRef.current?.scrollIntoView({ block: "center" });
   }
+
+  const chipRow = (
+    <div className="chips" role="list" aria-label={t("home.examples")}>
+      {chips.map((preset) => (
+        <button key={preset.id} type="button" role="listitem" className="chip-btn"
+          disabled={phase !== "idle"} onClick={() => runPreset(preset)}>
+          {preset.text}
+        </button>
+      ))}
+    </div>
+  );
+  const drawer = <PresetDrawer presets={presets} disabled={phase !== "idle"} onRun={runPreset} onEdit={editPreset} />;
 
   return (
     <div className="home">
@@ -272,7 +296,9 @@ export default function Home({
             <span className="mic-label">{phase === "listening" ? `${secondsLeft}s` : phase === "processing" ? "…" : t("home.micLabel")}</span>
           </button>
           <p className="mic-hint">
-            {phase === "listening" ? t("home.listening") : t("home.micHint", { n: MAX_SECONDS })}
+            {phase === "listening"
+              ? t(live ? "home.listeningAuto" : "home.listening")
+              : t("home.micHint", { n: MAX_SECONDS })}
           </p>
           {phase === "listening" && (
             <div className="timer-track" aria-hidden="true">
@@ -281,14 +307,7 @@ export default function Home({
           )}
         </div>
 
-        <div className="chips" role="list" aria-label={t("home.examples")}>
-          {chips.map((preset) => (
-            <button key={preset.id} type="button" role="listitem" className="chip-btn"
-              disabled={phase !== "idle"} onClick={() => runPreset(preset)}>
-              {preset.text}
-            </button>
-          ))}
-        </div>
+        {!production && chipRow}
 
         <form className="text-entry" onSubmit={(e) => { e.preventDefault(); submitText(text); }}>
           <input ref={inputRef} value={text} onChange={(e) => setText(e.target.value)} maxLength={500}
@@ -303,7 +322,13 @@ export default function Home({
           {t("home.cashSale")}
         </button>
 
-        <PresetDrawer presets={presets} disabled={phase !== "idle"} onRun={runPreset} onEdit={editPreset} />
+        {production ? (
+          <details className="samples">
+            <summary>{t("home.sampleCommands")}</summary>
+            {chipRow}
+            {drawer}
+          </details>
+        ) : drawer}
       </section>
 
       <section className="recent card" aria-label={t("home.recent")}>
@@ -337,6 +362,12 @@ export default function Home({
       {cashOpen && (
         <CashSaleSheet notify={notify} onClose={() => setCashOpen(false)}
           onDraft={(result) => { setCashOpen(false); setFlow({ result, transcript: "" }); }} />
+      )}
+
+      {adding && (
+        <AddCustomerSheet initialName={adding.name} voice={adding.voice} listenLang={listenLang} notify={notify}
+          onClose={() => setAdding(null)}
+          onSaved={(saved) => { setAdding(null); notify(t("add.saved", { name: saved.name })); refresh(); }} />
       )}
 
       {flow && (

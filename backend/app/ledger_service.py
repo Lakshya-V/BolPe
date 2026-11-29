@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 from fastapi import HTTPException
 
-from app import ledger_store, limits, metrics, stock, timeutil, voice_commands, voice_pipeline
+from app import intent_router, ledger_store, limits, metrics, stock, timeutil, voice_commands, voice_pipeline
 from app.database import write_tx
 from app.money import UNIT_LABEL, format_qty, format_rupees, line_amount
 
@@ -95,21 +95,19 @@ def with_voice_fields(conn: sqlite3.Connection, shop_id: int, response: dict, de
 
 def handle_utterance(conn: sqlite3.Connection, shop_id: int, text: str, confidence: float) -> dict:
     detected = voice_commands.detect_language(text)
-    result = _interpret(conn, shop_id, text, confidence, detected)
-    return with_voice_fields(conn, shop_id, result, detected)
-
-
-def _interpret(conn: sqlite3.Connection, shop_id: int, text: str, confidence: float, detected: str) -> dict:
     customers, items = load_catalog(conn, shop_id)
-    parsed = voice_pipeline.parse_utterance(text, customers, items, confidence)
-    if parsed.intent == "unknown" and parsed.confidence >= limits.RETRY_CONFIDENCE and voice_pipeline.llm_available():
-        rewritten = voice_pipeline.llm_normalize(text)
-        if rewritten:
-            retry = voice_pipeline.parse_utterance(rewritten, customers, items, confidence)
-            if retry.intent != "unknown":
-                parsed = retry
-                metrics.incr("llm_rescues")
+    parsed, source = intent_router.interpret(text, customers, items, confidence)
+    result = _interpret(conn, shop_id, text, parsed, detected, customers)
+    result["source"] = source
+    response = with_voice_fields(conn, shop_id, result, detected)
+    if response["intent"] == "change_ui_language" and response["status"] == "action":
+        # Confirm in the language just chosen, whatever the Voice Language is. Nothing is saved.
+        response["reply_language"] = voice_commands.UI_REPLIES[response["ui_language"]][0]
+    return response
 
+
+def _interpret(conn: sqlite3.Connection, shop_id: int, text: str, parsed: voice_pipeline.ParseResult,
+               detected: str, customers: list[dict]) -> dict:
     response = _empty_response(parsed.intent, parsed.confidence)
     if not text.strip() or parsed.confidence < limits.RETRY_CONFIDENCE:
         response.update(status="retry", prompt=voice_pipeline.RETRY_PROMPT)
@@ -188,6 +186,8 @@ def _empty_response(intent: str, confidence: float) -> dict:
     return {
         "status": "unknown",
         "intent": intent,
+        "source": "deterministic",  # or the live LLM's model name
+        "ui_language": None,
         "prompt": "",
         "confidence": round(confidence, 2),
         "voice_mode": "live" if live else "demo",
@@ -229,6 +229,14 @@ def _command_answer(conn: sqlite3.Connection, shop_id: int, intent: str, payload
     elif intent == "set_voice":
         update_voice_settings(conn, shop_id, payload)
         response.update(settings_update=payload, prompt="Voice setting badal di")
+    elif intent == "change_ui_language":
+        # The screen language lives on the device, so there is nothing to save here.
+        language = payload["ui_language"]
+        response.update(ui_language=language, prompt=voice_commands.UI_REPLIES[language][1])
+    elif intent == "add_customer":
+        # Only opens the Add Customer form; it saves after its own "Save karein?".
+        name = payload.get("name")
+        response.update(new_customer_name=name, prompt=f"{name} ko jodte hain" if name else "Customer ka naam boliye")
     elif intent == "export_csv":
         # The download itself still needs the PIN (server-checked); voice only opens the PIN pop-up.
         response.update(export_csv=True, prompt="CSV download ke liye PIN daaliye")

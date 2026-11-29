@@ -2,14 +2,18 @@ import { useEffect, useRef, useState } from "react";
 import { api, errorText } from "../api.js";
 import { rupees, rupeesToPaise, validMobile } from "../format.js";
 import { useUi } from "../i18n/UiLanguage.jsx";
-import { chime, listenOnce, recognitionSupported, speak } from "../voice.js";
+import { MIN_REPLY_CONFIDENCE, classifyReply, useHandsFree } from "../useHandsFree.js";
+import { chime, listenOnce, recognitionSupported, speakText } from "../voice.js";
+import { saidCancel, saidNo, saidSkip, spokenPhone, spokenPrompts } from "../voiceForm.js";
 import Icon from "./Icon.jsx";
 import ReminderSheet from "./ReminderSheet.jsx";
 import Sheet from "./Sheet.jsx";
+import VoiceStatus from "./VoiceStatus.jsx";
 
 const LOW_CONFIDENCE = 0.8;
-const MIN_REPLY_CONFIDENCE = 0.65; // below this a spoken "haan" is not trusted to save money
 const REPLY_WINDOW_MS = 7000;
+const OWN_VOICE_LOOP = new Set(["disambiguate", "new_customer"]); // these pop-ups ask and listen themselves
+const MAX_RETRIES = 2;
 // Must match RATE_CHANGED_DETAIL in backend/app/ledger_service.py
 const RATE_CHANGED = "Item rate changed — please preview and confirm again";
 
@@ -56,7 +60,7 @@ export default function VoiceFlow({
         setEar("waiting");
         return;
       }
-      const { decision } = await api("/api/voice/confirm-reply", { method: "POST", body: { text: heard.transcript } });
+      const decision = await classifyReply(heard.transcript);
       if (stale()) return;
       if (decision === "confirm") actions.current.commit();
       else if (decision === "cancel") actions.current.cancel();
@@ -76,10 +80,9 @@ export default function VoiceFlow({
   useEffect(() => {
     stopHandsFree();
     settled.current = false;
+    if (OWN_VOICE_LOOP.has(result.status)) return stopHandsFree;
     const turn = generation.current;
-    const utterance = speak(result.speech_text || result.prompt, {
-      lang: result.reply_language || "hi-IN", gender: result.voice_gender || "female", live,
-    });
+    const utterance = speakText(result.speech_text || result.prompt, voiceOf(result));
     speech.current = utterance;
     if (result.status === "ready") {
       setEar("speaking");
@@ -87,7 +90,7 @@ export default function VoiceFlow({
         if (finished && turn === generation.current) listenForReply();
       });
     }
-    return stopHandsFree; // speak() only cancels if this is still the newest sentence
+    return stopHandsFree; // speakText() only cancels if this is still the newest sentence
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [result]);
 
@@ -162,15 +165,17 @@ export default function VoiceFlow({
     case "ready":
       return <ConfirmSheet {...{ result, transcript, busy, commit, cancel, ear }} voiceReply={listenForReply} />;
     case "disambiguate":
-      return <DisambiguateSheet {...{ result, busy, resolve, cancel, onResult }} />;
+      return <DisambiguateSheet {...{ result, listenLang, busy, resolve, cancel, notify, onResult }} />;
     case "new_customer":
-      return <NewCustomerSheet {...{ result, busy, resolve, cancel, notify }} />;
+      return <NewCustomerSheet {...{ result, listenLang, busy, resolve, cancel, notify }} />;
     case "needs_amount":
       return <NeedsAmountSheet {...{ result, busy, resolve, cancel, notify }} />;
     default:
       return <AnswerSheet result={result} onClose={onClose} />;
   }
 }
+
+const voiceOf = (result) => ({ lang: result.reply_language || "hi-IN", gender: result.voice_gender || "female" });
 
 function Transcript({ text }) {
   return text ? <p className="transcript">“{text}”</p> : null;
@@ -245,9 +250,38 @@ function ConfirmSheet({ result, transcript, busy, commit, cancel, voiceReply, ea
   );
 }
 
-function DisambiguateSheet({ result, busy, resolve, cancel, onResult }) {
+function DisambiguateSheet({ result, listenLang, busy, resolve, cancel, notify, onResult }) {
   const { t } = useUi();
+  const hands = useHandsFree({ speech: voiceOf(result), notify });
+  const retries = useRef(0);
+
+  function ask(question) {
+    hands.ask(question, async (heard, stale) => {
+      let reply = { decision: "unclear" };
+      if (heard && heard.confidence >= MIN_REPLY_CONFIDENCE) {
+        reply = await api("/api/voice/choose", {
+          method: "POST", body: { text: heard.transcript, customer_ids: result.options.map((o) => o.id) },
+        });
+      }
+      if (stale()) return;
+      const option = result.options.find((o) => o.id === reply.customer_id);
+      if (reply.decision === "chosen" && option) pick(option);
+      else if (reply.decision === "cancel") cancel();
+      else if ((retries.current += 1) <= MAX_RETRIES) {
+        ask(`${spokenPrompts(result.reply_language).again} ${result.speech_text || result.prompt}`);
+      }
+    }, { listenLang });
+  }
+
+  useEffect(() => {
+    retries.current = 0;
+    ask(result.speech_text || result.prompt);
+    return hands.stop;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [result]);
+
   function pick(option) {
+    hands.stop();
     if (result.idempotency_key) return resolve({ customer_id: option.id });
     // Balance question: answer locally from the option's balance.
     const balance = option.balance_paise;
@@ -267,15 +301,52 @@ function DisambiguateSheet({ result, busy, resolve, cancel, onResult }) {
           </button>
         ))}
       </div>
+      <VoiceStatus ear={hands.ear} />
+      {recognitionSupported() && (
+        <button type="button" className="btn outline wide voice-again" onClick={hands.listenAgain}
+          disabled={busy || hands.ear === "listening"} aria-label={t("form.micLabel")}>
+          <Icon name="mic" size={18} />
+        </button>
+      )}
     </Sheet>
   );
 }
 
-function NewCustomerSheet({ result, busy, resolve, cancel, notify }) {
+function NewCustomerSheet({ result, listenLang, busy, resolve, cancel, notify }) {
   const { t } = useUi();
   const [phone, setPhone] = useState("");
+  const hands = useHandsFree({ speech: voiceOf(result), notify });
+  const retries = useRef(0);
+  const prompts = spokenPrompts(result.reply_language);
+
+  /** "X is new. Add?" -> mobile or Skip. Resolving saves nothing: "Confirm karein?" comes next. */
+  function ask(question) {
+    hands.ask(question, async (heard, stale) => {
+      const said = heard?.transcript ?? "";
+      const mobile = spokenPhone(said);
+      if (mobile || saidSkip(said)) {
+        hands.stop();
+        setPhone(mobile ?? "");
+        return resolve({ create_customer: true, customer_phone: mobile });
+      }
+      if (saidCancel(said) || saidNo(said)) return cancel(); // "nahi" answers "add them?"
+      const yes = heard && (await classifyReply(said)) === "confirm";
+      if (stale()) return undefined;
+      if ((retries.current += 1) <= MAX_RETRIES) ask(yes ? prompts.phone : `${prompts.again} ${prompts.phone}`);
+      return undefined;
+    }, { listenLang: listenLang === "ta-IN" ? "en-IN" : listenLang });
+  }
+
+  useEffect(() => {
+    retries.current = 0;
+    ask(`${result.speech_text || result.prompt} ${prompts.phone}`);
+    return hands.stop;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [result]);
+
   function submit(event) {
     event.preventDefault();
+    hands.stop();
     let mobile = null;
     if (phone.trim()) {
       mobile = validMobile(phone);
@@ -293,10 +364,18 @@ function NewCustomerSheet({ result, busy, resolve, cancel, notify }) {
         </label>
         <label className="field">
           <span>{t("new.mobile")}</span>
-          <input inputMode="tel" placeholder="98765 43210" value={phone} onChange={(e) => setPhone(e.target.value)} />
+          <input inputMode="tel" placeholder={t("new.phonePlaceholder")} value={phone} onFocus={hands.stop}
+            onChange={(e) => { hands.stop(); setPhone(e.target.value); }} />
         </label>
+        <VoiceStatus ear={hands.ear} />
         <div className="actions">
           <button type="button" className="btn ghost" onClick={cancel}>{t("new.no")}</button>
+          {recognitionSupported() && (
+            <button type="button" className="btn outline mic-reply" onClick={hands.listenAgain}
+              disabled={busy || hands.ear === "listening"} aria-label={t("form.micLabel")}>
+              <Icon name="mic" size={18} />
+            </button>
+          )}
           <button type="submit" className="btn primary" disabled={busy}>{t("new.yes")}</button>
         </div>
       </form>
@@ -323,7 +402,7 @@ function NeedsAmountSheet({ result, busy, resolve, cancel, notify }) {
           <span>{line?.description}</span>
           <div className="rupee-input">
             <b>₹</b>
-            <input inputMode="decimal" autoFocus placeholder="0" value={amount} onChange={(e) => setAmount(e.target.value)} />
+            <input inputMode="decimal" autoFocus placeholder={t("amount.placeholder")} value={amount} onChange={(e) => setAmount(e.target.value)} />
           </div>
         </label>
         <div className="actions">

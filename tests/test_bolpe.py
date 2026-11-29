@@ -538,13 +538,21 @@ def live(client, monkeypatch):
         return state["handler"](request)
 
     monkeypatch.setattr(voice_pipeline, "_client",
-                        lambda: httpx.Client(transport=httpx.MockTransport(transport), timeout=2.5))
+                        lambda timeout=None: httpx.Client(transport=httpx.MockTransport(transport), timeout=timeout or 2.5))
     return state
 
 
 def chat_reply(content):
     return httpx.Response(200, json={"choices": [{"index": 0, "finish_reason": "stop",
                                                   "message": {"role": "assistant", "content": content}}]})
+
+
+def is_router(body):
+    return body["messages"][0]["content"].startswith("You route")
+
+
+def route_reply(**route):
+    return chat_reply(json.dumps(route))
 
 
 def assert_no_leaks(caplog, *secrets):
@@ -559,6 +567,8 @@ def test_live_summary_uses_grounded_llm_answer_and_sends_only_metrics(client, li
 
     def handler(request):
         body = json.loads(request.content)
+        if is_router(body):
+            return route_reply(intent="business_qa")
         seen["body"] = body
         facts = json.loads(body["messages"][1]["content"])
         return chat_reply(json.dumps({"answer": f"{facts['period']} {facts['udhaar_likha']} udhaar aur "
@@ -568,8 +578,9 @@ def test_live_summary_uses_grounded_llm_answer_and_sends_only_metrics(client, li
     result = process(client, question)
     assert result["answer"].startswith("Pichhle 7 din mein ₹2,835 udhaar aur ₹2,450 jama")
 
-    request = live["requests"][0]
-    assert str(request.url) == "https://api.sarvam.ai/v1/chat/completions"
+    assert len(live["requests"]) == 2 and result["source"] == "sarvam-105b"
+    request = live["requests"][1]  # the phrasing call, after the routing call
+    assert str(request.url) == "https://api.sarvam.ai/v2/chat/completions"
     assert request.headers["api-subscription-key"] == FAKE_KEY
     body = seen["body"]
     assert body["model"] == "sarvam-105b"
@@ -689,20 +700,21 @@ def test_live_tts_payload_success_and_fallback(client, live, caplog):
     assert_no_leaks(caplog, FAKE_KEY, text)
 
 
-def test_live_llm_normalize_rescues_unknown_utterance(client, live, caplog):
+def test_live_router_rescues_an_utterance_the_parser_cannot_read(client, live, caplog):
     caplog.set_level(logging.DEBUG)
-    odd = "arre woh wale bhai aaye the"
+    odd = "arre woh graph wali cheez saamne lao"
 
     def handler(request):
         body = json.loads(request.content)
         assert body["response_format"] == {"type": "json_object"}
-        return chat_reply(json.dumps({"command": "Ramesh Gupta 500 rupaye jama"}))
+        assert body["model"] == "sarvam-105b" and body["reasoning_effort"] is None
+        assert body["messages"][1]["content"] == odd
+        return route_reply(intent="navigate", tab="analytics")
 
     live["handler"] = handler
     result = process(client, odd)
-    assert len(live["requests"]) == 1, "rule parser should have failed and asked the LLM once"
-    assert result["intent"] == "payment_received"
-    assert result["totals"]["payment_paise"] == 50_000
+    assert [str(r.url) for r in live["requests"]] == ["https://api.sarvam.ai/v2/chat/completions"]
+    assert (result["intent"], result["navigate_to"], result["source"]) == ("navigate", "analytics", "sarvam-105b")
     assert_no_leaks(caplog, FAKE_KEY, odd)
 
 
@@ -2100,7 +2112,9 @@ def sarvam_ok(request):
         return httpx.Response(200, json={"transcript": "Ramesh Gupta ka kitna baaki hai"})
     if request.url.path == "/text-to-speech":
         return httpx.Response(200, json={"audios": ["UklGRg=="]})
-    return chat_reply(json.dumps({"answer": "Live jawab.", "command": "Ramesh Gupta 500 rupaye jama"}))
+    if is_router(json.loads(request.content)):
+        return route_reply(intent="business_qa")
+    return chat_reply(json.dumps({"answer": "Live jawab."}))
 
 
 def audio_request(client):
@@ -2114,13 +2128,13 @@ def cap_warnings(caplog):
 
 def test_daily_cap_falls_back_cleanly_for_every_kind_of_call(client, live, neural, monkeypatch, db, caplog):
     caplog.set_level(logging.DEBUG)
-    set_limit(monkeypatch, 2)
+    set_limit(monkeypatch, 3)
     live["handler"] = sarvam_ok
 
-    # Within the cap: both calls really go upstream.
+    # Within the cap: routing, phrasing and speech all really go upstream.
     assert process(client, "Aaj ka hisaab kya hai?")["answer"] == "Live jawab."
     assert speak_request(client)["audio_base64"] == "UklGRg=="
-    assert len(live["requests"]) == 2
+    assert len(live["requests"]) == 3
 
     # Cap reached: every path still works, and nothing else is sent upstream.
     summary_answer = process(client, "Aaj ka hisaab kya hai?")
@@ -2140,8 +2154,8 @@ def test_daily_cap_falls_back_cleanly_for_every_kind_of_call(client, live, neura
     assert (heard["status"], heard["fallback"], heard["live_limit_reached"]) == ("retry", "text", True)
     assert "limit poori ho gayi" in heard["prompt"]
 
-    assert len(live["requests"]) == 2
-    assert usage_rows(db)[0][1] == 2  # blocked attempts are not counted
+    assert len(live["requests"]) == 3
+    assert usage_rows(db)[0][1] == 3  # blocked attempts are not counted
 
     # The app is told to listen with the browser instead of uploading audio.
     health = client.get("/api/health").json()
@@ -2223,11 +2237,11 @@ def test_openai_llm_calls_share_the_cap(client, live, monkeypatch):
 
     monkeypatch.setattr(config, "LLM_PROVIDER", "openai")
     monkeypatch.setattr(config, "OPENAI_API_KEY", "sk-openai-fake")
-    set_limit(monkeypatch, 1)
+    set_limit(monkeypatch, 2)  # one command: routing plus phrasing
     live["handler"] = sarvam_ok
     assert process(client, "Aaj ka hisaab kya hai?")["answer"] == "Live jawab."
     assert process(client, "Aaj ka hisaab kya hai?")["answer"].startswith("Aaj ₹0")
-    assert [r.url.host for r in live["requests"]] == ["api.openai.com"]
+    assert [r.url.host for r in live["requests"]] == ["api.openai.com"] * 2
 
 
 def test_demo_mode_never_uses_the_allowance(client, neural, monkeypatch, db):
@@ -2284,3 +2298,254 @@ def test_daily_limit_defaults_are_shipped():
         root / "docker-compose.yml").read_text(encoding="utf-8")
     assert '_as_limit(os.getenv("LIVE_API_DAILY_LIMIT"), 150)' in (
         root / "backend" / "app" / "config.py").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------- screen language, routing priority, source
+
+NAVIGATION = [("Analytics dikhao", "analytics"), ("Settings kholo", "settings"),
+              ("Customers dikhao", "customers"), ("Home jao", "home"), ("zara Analytics dikha do", "analytics")]
+SCREEN_LANGUAGE = [
+    ("Screen Hindi mein karo", "hi"), ("Display language English karo", "en"), ("App Tamil mein dikhao", "ta"),
+    ("Screen Hinglish karo", "hinglish"), ("Change screen language to English", "en"),
+    ("स्क्रीन हिंदी में करो", "hi"), ("ஆப் தமிழ் காட்டு", "ta"),
+]
+
+
+def pending_count(db):
+    with db() as conn:
+        return conn.execute("SELECT COUNT(*) FROM pending_entries").fetchone()[0]
+
+
+def voice_pair(client):
+    settings = client.get("/api/settings").json()
+    return settings["voice_gender"], settings["preferred_language"]
+
+
+@pytest.mark.parametrize("text,language", SCREEN_LANGUAGE)
+def test_change_ui_language_by_voice_never_touches_voice_settings(client, db, text, language):
+    client.patch("/api/settings/voice", json={"preferred_language": "en-IN", "voice_gender": "male"})
+    result = process(client, text)
+    assert (result["status"], result["intent"], result["ui_language"]) == ("action", "change_ui_language", language)
+    assert result["source"] == "deterministic" and result["settings_update"] is None
+    # Confirmed in the language just chosen, in the chosen speaker voice.
+    reply_language = {"hinglish": "hi-IN", "en": "en-IN", "hi": "hi-IN", "ta": "ta-IN"}[language]
+    assert (result["reply_language"], result["voice_gender"]) == (reply_language, "male")
+    assert result["speech_text"] == result["prompt"] != ""
+    assert voice_pair(client) == ("male", "en-IN")
+    assert pending_count(db) == 0
+
+
+@pytest.mark.parametrize("text", ["Switch to Hindi", "Speak in English", "Hindi mein bolo"])
+def test_voice_language_commands_are_not_screen_language_commands(client, text):
+    result = process(client, text)
+    assert (result["intent"], result["ui_language"]) == ("set_voice", None)
+
+
+@pytest.mark.parametrize("text,tab", NAVIGATION)
+def test_navigation_is_never_a_new_customer(client, db, text, tab):
+    result = process(client, text)
+    assert (result["intent"], result["navigate_to"], result["new_customer_name"]) == ("navigate", tab, None)
+    assert pending_count(db) == 0
+
+
+@pytest.mark.parametrize("text,intent", [(t, "navigate") for t, _ in NAVIGATION]
+                         + [(t, "change_ui_language") for t, _ in SCREEN_LANGUAGE])
+def test_app_commands_beat_the_live_llm_and_are_not_sent_to_it(client, live, text, intent):
+    live["handler"] = lambda request: route_reply(intent="add_customer", customer_name="Analytics")
+    result = process(client, text)
+    assert (result["intent"], result["source"]) == (intent, "deterministic")
+    assert live["requests"] == []
+
+
+@pytest.mark.parametrize("name", ["Analytics", "Settings", "Screen", "Home", "App"])
+def test_llm_cannot_turn_an_app_word_into_a_customer(client, live, name):
+    live["handler"] = lambda request: route_reply(intent="add_customer", customer_name=name)
+    result = process(client, f"mujhe {name} wala kuch chahiye tha bhai")
+    assert result["new_customer_name"] is None
+
+
+@pytest.mark.parametrize("text", ["Naya customer jodo", "Add new customer", "Customer add karo", "नया ग्राहक जोड़ो"])
+def test_add_customer_command_only_opens_the_form(client, db, text):
+    before = len(client.get("/api/customers").json())
+    result = process(client, text)
+    assert (result["status"], result["intent"], result["new_customer_name"]) == ("action", "add_customer", None)
+    english = text == "Add new customer" or text == "Customer add karo" and result["reply_language"] == "en-IN"
+    assert result["reply_language"] == ("en-IN" if english else "hi-IN")
+    assert result["speech_text"] == ("Say the customer's name." if english else "Customer ka naam boliye")
+    assert len(client.get("/api/customers").json()) == before and pending_count(db) == 0
+
+
+def test_llm_add_customer_keeps_only_a_name_that_was_heard(client, live):
+    live["handler"] = lambda request: route_reply(intent="add_customer", customer_name="mahesh")
+    assert process(client, "Mahesh bhai ko apni list mein daalna hai")["new_customer_name"] == "Mahesh"
+    live["handler"] = lambda request: route_reply(intent="add_customer", customer_name="Vikram")
+    assert process(client, "Mahesh bhai ko apni list mein daalna hai")["new_customer_name"] is None
+
+
+def test_source_says_who_decided(client, live, monkeypatch):
+    live["handler"] = lambda request: route_reply(intent="record_udhaar", command="Ramesh Gupta 20 rupaye udhaar")
+    agreed = process(client, "Ramesh Gupta ka 20 rupaye udhaar likho")
+    assert (agreed["source"], agreed["totals"]["credit_sale_paise"]) == ("sarvam-105b", 2_000)
+
+    live["handler"] = lambda request: route_reply(intent="navigate", tab="home")  # disagrees with the money
+    overruled = process(client, "Ramesh Gupta ka 20 rupaye udhaar likho")
+    assert (overruled["source"], overruled["intent"]) == ("deterministic", "credit_sale")
+
+    live["handler"] = lambda request: httpx.Response(500)
+    assert process(client, "Aaj ka hisaab kya hai?")["source"] == "deterministic"
+
+
+def test_source_in_demo_mode_and_parse_alias(client):
+    response = client.post("/api/voice/parse", json={"text": "Analytics dikhao"})
+    assert response.status_code == 200
+    assert (response.json()["source"], response.json()["navigate_to"]) == ("deterministic", "analytics")
+    assert process(client, "Ramesh Gupta ka 20 rupaye udhaar likho")["source"] == "deterministic"
+
+
+@pytest.mark.parametrize("amount", [999_999, 5_000, 50])
+def test_llm_cannot_change_a_spoken_amount(client, live, amount):
+    live["handler"] = lambda request: route_reply(intent="record_udhaar", command=f"Ramesh Gupta {amount} rupaye udhaar")
+    result = process(client, "Ramesh Gupta ka 20 rupaye udhaar likho")
+    assert result["totals"]["credit_sale_paise"] == 2_000
+
+
+@pytest.mark.parametrize("intent,command", [
+    ("record_payment", "Ramesh Gupta 500 rupaye jama"),
+    ("record_udhaar", "Ramesh Gupta ko 2 kilo cheeni udhaar"),
+    ("record_cash", "cash sale 150"),
+])
+def test_llm_cannot_invent_money(client, live, db, intent, command):
+    live["handler"] = lambda request: route_reply(intent=intent, command=command)
+    result = process(client, "arre woh wale bhai aaye the")
+    assert (result["intent"], result["source"], result["lines"]) == ("unknown", "deterministic", [])
+    assert pending_count(db) == 0
+
+
+def test_a_spoken_number_may_not_be_used_twice(client):
+    from app import intent_router
+
+    items = [{"id": 1, "name": "Cheeni", "aliases": "cheeni"}]
+    once = [{"quantity_milli": 2_000, "amount_paise": None}]
+    assert intent_router._numbers_were_spoken(once, "2 kilo cheeni", items)
+    assert not intent_router._numbers_were_spoken(once + [{"quantity_milli": None, "amount_paise": 200}],
+                                                  "2 kilo cheeni", items)
+    half = [{"quantity_milli": 500, "amount_paise": None}]
+    assert intent_router._numbers_were_spoken(half, "paanch sau gram cheeni", items)
+    assert not intent_router._numbers_were_spoken(half, "cheeni likh do", items)
+
+
+def test_llm_cannot_pick_between_two_customers_with_the_same_name(client, live):
+    live["handler"] = lambda request: route_reply(intent="record_udhaar", command="Ramesh Gupta 100 rupaye udhaar")
+    result = process(client, "Ramesh ko 100 rupaye udhaar")
+    assert result["status"] == "disambiguate" and len(result["options"]) == 2
+
+
+@pytest.mark.parametrize("command", ["20 kilo cheeni stock mein add karo", "cheeni ka stock 500 kilo set karo"])
+def test_llm_cannot_change_stock(client, live, command):
+    before = client.get("/api/items").json()
+    live["handler"] = lambda request: route_reply(intent="stock_update", command=command)
+    result = process(client, "arre woh godown wala kaam kar dena")
+    assert (result["intent"], result["stock_updates"]) == ("stock_unclear", [])
+    assert client.get("/api/items").json() == before
+
+
+@pytest.mark.parametrize("intent", ["undo", "confirm", "export_csv", "pin_change_blocked", "delete_all", ""])
+def test_llm_cannot_trigger_actions_outside_its_list(client, live, intent):
+    live["handler"] = lambda request: route_reply(intent=intent, command="undo")
+    result = process(client, "arre woh wale bhai aaye the")
+    assert (result["intent"], result["undo_group_id"], result["export_csv"]) == ("unknown", None, False)
+
+
+@pytest.mark.parametrize("reply", ['[1, 2]', '"navigate"', '{"intent": 7}', '{"intent":"navigate","tab":"admin"}',
+                                   '{"intent":"change_ui_language","ui_language":"fr"}'])
+def test_malformed_router_replies_fall_back(client, live, reply):
+    live["handler"] = lambda request: chat_reply(reply)
+    result = process(client, "arre woh wale bhai aaye the")
+    assert (result["intent"], result["source"]) == ("unknown", "deterministic")
+
+
+@pytest.mark.parametrize("text", ["PIN 4321 kar do", "mera pin kya hai", "पिन बदलो"])
+def test_pin_speech_never_reaches_the_llm(client, live, text):
+    live["handler"] = lambda request: pytest.fail("PIN speech must not reach the LLM")
+    process(client, text)
+    assert live["requests"] == []
+
+
+def test_live_tts_waits_longer_than_other_calls(client, live, monkeypatch):
+    from app import limits
+
+    assert (limits.TTS_TIMEOUT_SECONDS, limits.UPSTREAM_TIMEOUT_SECONDS) == (8.0, 7.0)
+    monkeypatch.setattr(limits, "UPSTREAM_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(limits, "TTS_TIMEOUT_SECONDS", 1.5)
+
+    def slow(request):
+        time.sleep(0.6)
+        return httpx.Response(200, json={"audios": ["UklGRg=="]})
+
+    live["handler"] = slow
+    assert speak_request(client)["audio_base64"] == "UklGRg=="
+
+
+def test_the_app_waits_longer_for_speech_than_the_server_does():
+    from pathlib import Path
+
+    from app import limits
+
+    source = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "voice.js").read_text(encoding="utf-8")
+    wait_ms = int(re.search(r"FETCH_LIMIT_MS = (\d+)", source).group(1))
+    assert wait_ms >= limits.TTS_TIMEOUT_SECONDS * 1000 + 1000
+
+
+def test_only_the_central_helper_uses_browser_speech():
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "frontend" / "src"
+    users = {p.name for p in src.rglob("*.js*") if "speechSynthesis" in p.read_text(encoding="utf-8")}
+    assert users == {"voice.js"}
+
+
+def test_live_stt_sends_a_bare_audio_type(client, live):
+    live["handler"] = lambda request: httpx.Response(200, json={"transcript": "Home dikhao"})
+    client.post("/api/voice/process-audio", files={"file": ("v.webm", b"x" * 100, "audio/webm;codecs=opus")},
+                data={"language": "hi-IN", "duration_ms": "1000"})
+    form = live["requests"][0].read()
+    assert b"Content-Type: audio/webm\r\n" in form and b"codecs" not in form
+
+
+@pytest.mark.parametrize("example", ["रमेश को 2 किलो चीनी", "ரமேஷ்க்கு 2 கிலோ சர்க்கரை"])
+def test_native_script_placeholder_examples_really_work(client, example):
+    result = process(client, example)
+    assert result["intent"] == "credit_sale" and result["lines"][0]["quantity_milli"] == 2_000
+
+
+def choose(client, text, ids):
+    response = client.post("/api/voice/choose", json={"text": text, "customer_ids": ids})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize("said,expected", [
+    ("Gupta", "Ramesh Gupta"), ("Ramesh Yadav wala", "Ramesh Yadav"), ("B-12", "Ramesh Gupta"),
+    ("doodh wale", "Ramesh Yadav"), ("दूसरा नहीं, यादव", None), ("यादव", "Ramesh Yadav"), ("गुप्ता", "Ramesh Gupta"),
+    ("Ramesh", None), ("Gupta nahi", None), ("Gupta ya Yadav", None), ("Sunita", None), ("haan", None),
+])
+def test_spoken_customer_choice(client, db, said, expected):
+    options = process(client, "Ramesh ko 100 rupaye udhaar")["options"]
+    names = {o["id"]: o["label"] for o in options}
+    before = pending_count(db)
+    result = choose(client, said, [o["id"] for o in options])
+    if expected is None:
+        assert result["decision"] != "chosen"
+    else:
+        assert result["decision"] == "chosen" and names[result["customer_id"]].startswith(expected)
+    assert pending_count(db) == before
+
+
+def test_spoken_choice_by_position_and_cancel(client):
+    ids = [o["id"] for o in process(client, "Ramesh ko 100 rupaye udhaar")["options"]]
+    assert choose(client, "doosra wala", ids) == {"decision": "chosen", "customer_id": ids[1]}
+    assert choose(client, "pehla", ids) == {"decision": "chosen", "customer_id": ids[0]}
+    assert choose(client, "cancel karo", ids) == {"decision": "cancel", "customer_id": None}
+    assert choose(client, "pehla", [999_999]) == {"decision": "unclear", "customer_id": None}
+    assert client.post("/api/voice/choose", json={"text": "x", "customer_ids": []}).status_code == 422
+

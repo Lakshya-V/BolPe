@@ -60,12 +60,12 @@ export default function CashSaleSheet({ notify, onDraft, onClose }) {
         {item && (
           <label className="field">
             <span>{t("cash.quantity", { unit: UNIT_LABEL[item.unit] })}</span>
-            <input inputMode="decimal" placeholder="1" value={qty} onChange={(e) => setQty(e.target.value)} />
+            <input inputMode="decimal" placeholder={t("cash.qtyPlaceholder")} value={qty} onChange={(e) => setQty(e.target.value)} />
           </label>
         )}
         <label className="field">
           <span>{t(item ? "cash.amountOrRate" : "cash.amount")}</span>
-          <input inputMode="decimal" placeholder="150" value={amount} onChange={(e) => setAmount(e.target.value)} />
+          <input inputMode="decimal" placeholder={t("cash.amountPlaceholder")} value={amount} onChange={(e) => setAmount(e.target.value)} />
         </label>
         <div className="actions">
           <button type="button" className="btn ghost" onClick={onClose}>{t("common.cancel")}</button>

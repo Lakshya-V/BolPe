@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from app import config, database, ledger_service, limits, metrics, neural_tts, voice_pipeline
 from app.auth import current_shop_id
 from app.money import normalize_phone
-from app.schemas import ProcessRequest, ReplyRequest, ResolveRequest, SpeakRequest
+from app.schemas import ChooseRequest, ProcessRequest, ReplyRequest, ResolveRequest, SpeakRequest
 
 router = APIRouter(prefix="/api/voice", tags=["voice"])
 _LANGUAGES = {"hi-IN", "ta-IN", "en-IN"}
@@ -38,6 +38,7 @@ def presets() -> list[dict]:
     return voice_pipeline.DEMO_PRESETS
 
 
+@router.post("/parse")
 @router.post("/process")
 def process(body: ProcessRequest, shop_id: int = Depends(current_shop_id)) -> dict:
     started = time.perf_counter()
@@ -108,6 +109,14 @@ def resolve(body: ResolveRequest, shop_id: int = Depends(current_shop_id)) -> di
 def confirm_reply(body: ReplyRequest) -> dict:
     """Hands-free answer to the confirmation pop-up. Classifies only; writes nothing."""
     return {"decision": voice_pipeline.confirm_reply(body.text)}
+
+
+@router.post("/choose")
+def choose(body: ChooseRequest, shop_id: int = Depends(current_shop_id)) -> dict:
+    """Hands-free answer to "which customer?". Classifies only; writes nothing."""
+    with database.connect() as conn:
+        found = [ledger_service.get_customer(conn, shop_id, i) for i in body.customer_ids]
+    return voice_pipeline.choose_customer(body.text, [c for c in found if c])
 
 
 @router.post("/speak")

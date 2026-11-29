@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, errorText } from "../api.js";
+import AddCustomerSheet from "../components/AddCustomerSheet.jsx";
 import Icon from "../components/Icon.jsx";
 import ItemRates from "../components/ItemRates.jsx";
 import OfferCard from "../components/OfferCard.jsx";
@@ -7,7 +8,8 @@ import ReminderSheet from "../components/ReminderSheet.jsx";
 import Sheet from "../components/Sheet.jsx";
 import { useUi } from "../i18n/UiLanguage.jsx";
 import { daysSince, quantity, rupees, timeAgo, validMobile } from "../format.js";
-import { listenOnce, recognitionSupported } from "../voice.js";
+import { listenOnce, recognitionLanguage, recognitionSupported, stopSpeaking } from "../voice.js";
+import { voiceReplyLanguage } from "../voiceForm.js";
 
 export default function Customers({
   health, settings, refreshKey, refresh, notify, offerRequest, onOfferHandled,
@@ -17,6 +19,7 @@ export default function Customers({
   const [customers, setCustomers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [doorstep, setDoorstep] = useState(false);
+  const [adding, setAdding] = useState(false);
   const [reminderFor, setReminderFor] = useState(null);
   const [phoneFor, setPhoneFor] = useState(null);
   const [historyFor, setHistoryFor] = useState(null);
@@ -43,6 +46,11 @@ export default function Customers({
         <h1>{t("nav.customers")}</h1>
         <p className="muted">{t("customers.count", { n: customers.length })}</p>
       </header>
+
+      <button type="button" className="btn outline wide add-customer-btn"
+        onClick={() => { stopSpeaking(); setAdding(true); }}>
+        {t("add.button")}
+      </button>
 
       <section className="card filter-card" aria-label={t("customers.filterRegion")}>
         <label className="search">
@@ -114,6 +122,12 @@ export default function Customers({
 
       <ItemRates notify={notify} refreshKey={refreshKey} />
 
+      {adding && (
+        <AddCustomerSheet notify={notify} listenLang={recognitionLanguage(settings)}
+          voice={{ lang: voiceReplyLanguage(settings), gender: settings?.voice_gender ?? "female" }}
+          onClose={() => setAdding(false)}
+          onSaved={(saved) => { setAdding(false); notify(t("add.saved", { name: saved.name })); refresh(); }} />
+      )}
       {reminderFor && (
         <ReminderSheet customer={reminderFor} notify={notify} demo={Boolean(health?.mock_mode)}
           onClose={() => setReminderFor(null)} onSent={() => { setReminderFor(null); refresh(); }} />
@@ -164,7 +178,7 @@ function PhoneSheet({ customer, notify, onClose, onSaved }) {
         <label className="field">
           <span>{t("phone.label")}</span>
           <div className="input-row">
-            <input inputMode="tel" autoFocus placeholder="98765 43210" value={phone}
+            <input inputMode="tel" autoFocus placeholder={t("new.phonePlaceholder")} value={phone}
               onChange={(e) => setPhone(e.target.value)} />
             {recognitionSupported() && (
               <button type="button" className={`icon-btn mic-mini ${listening ? "on" : ""}`} onClick={listen}

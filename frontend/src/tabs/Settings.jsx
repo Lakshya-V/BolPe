@@ -8,7 +8,7 @@ import { exportCsv } from "../exportCsv.js";
 import { useUi } from "../i18n/UiLanguage.jsx";
 import { UI_LANGUAGES } from "../i18n/uiStrings.js";
 import { rupees } from "../format.js";
-import { speak } from "../voice.js";
+import { speakText } from "../voice.js";
 
 const GENDERS = ["female", "male"];
 // Spoken-language choices keep their own names; only "Auto" follows the Display Language.
@@ -108,7 +108,7 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
       const saved = await api("/api/settings/voice", { method: "PATCH", body: change });
       refresh();
       const hindi = saved.preferred_language === "hi-IN" || saved.preferred_language === "auto";
-      speak(hindi ? "Namaste, yeh aapki nayi awaaz hai" : "Hello, this is your new voice", {
+      speakText(hindi ? "Namaste, yeh aapki nayi awaaz hai" : "Hello, this is your new voice", {
         lang: hindi ? "hi-IN" : "en-IN", gender: saved.voice_gender, live: health?.voice_mode === "live",
       });
     } catch (e) {
@@ -204,7 +204,7 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
         <div className="setting-block">
           <h3>{t("settings.upiId")}</h3>
           <div className="input-row">
-            <input value={upi} onChange={(e) => setUpi(e.target.value)} placeholder="dukaan@upi" aria-label={t("settings.upiId")} />
+            <input value={upi} onChange={(e) => setUpi(e.target.value)} placeholder={t("settings.upiPlaceholder")} aria-label={t("settings.upiId")} />
             <button type="button" className="btn primary" onClick={saveUpi} disabled={upi.trim() === (savedUpi ?? "")}>
               {t("common.save")}
             </button>
