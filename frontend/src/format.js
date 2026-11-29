@@ -42,13 +42,14 @@ export function daysSince(iso) {
   return Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 86_400_000));
 }
 
-export function timeAgo(iso) {
+/** `t` is the Display Language translator. */
+export function timeAgo(iso, t) {
   const seconds = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
-  if (seconds < 60) return "abhi";
-  if (seconds < 3600) return `${Math.floor(seconds / 60)} min pehle`;
-  if (seconds < 86_400) return `${Math.floor(seconds / 3600)} ghante pehle`;
+  if (seconds < 60) return t("time.now");
+  if (seconds < 3600) return t("time.minutes", { n: Math.floor(seconds / 60) });
+  if (seconds < 86_400) return t("time.hours", { n: Math.floor(seconds / 3600) });
   const days = Math.floor(seconds / 86_400);
-  return days === 1 ? "kal" : `${days} din pehle`;
+  return days === 1 ? t("time.yesterday") : t("time.days", { n: days });
 }
 
 export function digitsOnly(text) {

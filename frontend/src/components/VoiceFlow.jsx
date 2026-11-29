@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errorText } from "../api.js";
 import { rupees, rupeesToPaise, validMobile } from "../format.js";
+import { useUi } from "../i18n/UiLanguage.jsx";
 import { chime, listenOnce, recognitionSupported, speak } from "../voice.js";
 import Icon from "./Icon.jsx";
 import ReminderSheet from "./ReminderSheet.jsx";
@@ -175,33 +176,29 @@ function Transcript({ text }) {
   return text ? <p className="transcript">“{text}”</p> : null;
 }
 
-const EAR_TEXT = {
-  speaking: "🔊 Sunaa rahe hain… uske baad ‘Haan’ ya ‘Cancel’ boliye",
-  listening: "🎙 Sun rahe hain — ‘Haan / Likho’ ya ‘Nahi / Cancel’ boliye",
-  waiting: "Mic button dabakar dobara boliye, ya neeche tap kijiye",
-};
-
 function ConfirmSheet({ result, transcript, busy, commit, cancel, voiceReply, ear }) {
+  const { t } = useUi();
   const low = result.confidence < LOW_CONFIDENCE;
   const cash = result.intent === "cash_sale";
   const name = result.customer?.name ?? result.new_customer_name;
   const oldBalance = result.customer?.balance_paise ?? 0;
   return (
-    <Sheet title="Confirm karein?" onClose={cancel}>
+    <Sheet title={t("confirm.title")} onClose={cancel}>
       <Transcript text={transcript} />
       {cash ? (
-        <div className="who cash-who"><strong>Cash Sale — No Udhaar</strong></div>
+        <div className="who cash-who"><strong>{t("confirm.cashTitle")}</strong></div>
       ) : (
         <div className="who">
           <strong>{name}</strong>
-          {result.customer ? <span>{result.customer.label}</span> : <span className="chip amber">Naya customer</span>}
+          {result.customer ? <span>{result.customer.label}</span> : <span className="chip amber">{t("confirm.newCustomer")}</span>}
         </div>
       )}
       <ul className="lines">
         {result.lines.map((line) => (
           <li key={line.index} className={low ? "low" : ""}>
             <span className={`tag ${line.entry_type === "credit_sale" ? "tag-out" : "tag-in"}`}>
-              {line.entry_type === "payment_received" ? "Jama" : line.entry_type === "cash_sale" ? "Cash" : "Udhaar"}
+              {t(line.entry_type === "payment_received" ? "entry.payment"
+                : line.entry_type === "cash_sale" ? "entry.cash" : "entry.credit")}
             </span>
             <span className="line-desc">{line.description}</span>
             <b className={low ? "amber-text" : ""}>{rupees(line.amount_paise)}</b>
@@ -210,20 +207,20 @@ function ConfirmSheet({ result, transcript, busy, commit, cancel, voiceReply, ea
       </ul>
       {low && (
         <p className="hint amber-box">
-          Awaaz thodi saaf nahi thi ({Math.round(result.confidence * 100)}%) — amber rakam dhyaan se dekhiye.
+          {t("confirm.lowConfidence", { n: Math.round(result.confidence * 100) })}
         </p>
       )}
       {cash ? (
         <div className="balance-move">
-          <div><small>Cash mila</small><b>{rupees(result.totals.cash_sale_paise)}</b></div>
-          <div><small>Kisi ka khata nahi badlega</small></div>
+          <div><small>{t("confirm.cashReceived")}</small><b>{rupees(result.totals.cash_sale_paise)}</b></div>
+          <div><small>{t("confirm.noLedger")}</small></div>
         </div>
       ) : (
         <div className="balance-move">
-          <div><small>Purana balance</small><b>{rupees(oldBalance)}</b></div>
+          <div><small>{t("confirm.oldBalance")}</small><b>{rupees(oldBalance)}</b></div>
           <span aria-hidden="true">→</span>
           <div>
-            <small>Naya balance</small>
+            <small>{t("confirm.newBalance")}</small>
             <b className={result.projected_balance_paise < 0 ? "crimson-text" : ""}>
               {rupees(result.projected_balance_paise)}
             </b>
@@ -231,17 +228,17 @@ function ConfirmSheet({ result, transcript, busy, commit, cancel, voiceReply, ea
         </div>
       )}
       {result.advance_warning && <p className="warn-box" role="alert">{result.advance_warning}</p>}
-      {EAR_TEXT[ear] && <p className={`ear ear-${ear}`} aria-live="polite">{EAR_TEXT[ear]}</p>}
+      {ear !== "off" && <p className={`ear ear-${ear}`} aria-live="polite">{t(`ear.${ear}`)}</p>}
       <div className="actions">
-        <button type="button" className="btn ghost" onClick={cancel} disabled={busy}>Cancel</button>
+        <button type="button" className="btn ghost" onClick={cancel} disabled={busy}>{t("common.cancel")}</button>
         {recognitionSupported() && (
           <button type="button" className="btn outline mic-reply" onClick={voiceReply}
-            disabled={busy || ear === "listening"} aria-label="Haan ya nahi boliye">
+            disabled={busy || ear === "listening"} aria-label={t("confirm.replyLabel")}>
             <Icon name="mic" size={18} />
           </button>
         )}
         <button type="button" className="btn primary" onClick={commit} disabled={busy}>
-          {busy ? "Likh rahe hain…" : "Haan, likho"}
+          {t(busy ? "confirm.saving" : "confirm.yes")}
         </button>
       </div>
     </Sheet>
@@ -249,6 +246,7 @@ function ConfirmSheet({ result, transcript, busy, commit, cancel, voiceReply, ea
 }
 
 function DisambiguateSheet({ result, busy, resolve, cancel, onResult }) {
+  const { t } = useUi();
   function pick(option) {
     if (result.idempotency_key) return resolve({ customer_id: option.id });
     // Balance question: answer locally from the option's balance.
@@ -259,7 +257,7 @@ function DisambiguateSheet({ result, busy, resolve, cancel, onResult }) {
     onResult({ ...result, status: "answer", answer, prompt: answer, speech_text: answer });
   }
   return (
-    <Sheet title="Kaun sa customer?" onClose={cancel}>
+    <Sheet title={t("pick.title")} onClose={cancel}>
       <p className="prompt-text">{result.prompt}</p>
       <div className="option-list">
         {result.options.map((option) => (
@@ -274,6 +272,7 @@ function DisambiguateSheet({ result, busy, resolve, cancel, onResult }) {
 }
 
 function NewCustomerSheet({ result, busy, resolve, cancel, notify }) {
+  const { t } = useUi();
   const [phone, setPhone] = useState("");
   function submit(event) {
     event.preventDefault();
@@ -285,20 +284,20 @@ function NewCustomerSheet({ result, busy, resolve, cancel, notify }) {
     resolve({ create_customer: true, customer_phone: mobile });
   }
   return (
-    <Sheet title="Naya customer" onClose={cancel}>
+    <Sheet title={t("confirm.newCustomer")} onClose={cancel}>
       <form onSubmit={submit} className="form">
         <p className="prompt-text">{result.prompt}</p>
         <label className="field">
-          <span>Naam</span>
+          <span>{t("new.name")}</span>
           <input value={result.new_customer_name} readOnly />
         </label>
         <label className="field">
-          <span>Mobile (optional)</span>
+          <span>{t("new.mobile")}</span>
           <input inputMode="tel" placeholder="98765 43210" value={phone} onChange={(e) => setPhone(e.target.value)} />
         </label>
         <div className="actions">
-          <button type="button" className="btn ghost" onClick={cancel}>Nahi</button>
-          <button type="submit" className="btn primary" disabled={busy}>Haan, jodiye</button>
+          <button type="button" className="btn ghost" onClick={cancel}>{t("new.no")}</button>
+          <button type="submit" className="btn primary" disabled={busy}>{t("new.yes")}</button>
         </div>
       </form>
     </Sheet>
@@ -306,6 +305,7 @@ function NewCustomerSheet({ result, busy, resolve, cancel, notify }) {
 }
 
 function NeedsAmountSheet({ result, busy, resolve, cancel, notify }) {
+  const { t } = useUi();
   const [amount, setAmount] = useState("");
   const index = result.missing_amount_lines[0];
   const line = result.lines[index];
@@ -316,7 +316,7 @@ function NeedsAmountSheet({ result, busy, resolve, cancel, notify }) {
     resolve({ amounts: { [index]: paise } });
   }
   return (
-    <Sheet title="Rate save nahi hai" onClose={cancel}>
+    <Sheet title={t("amount.title")} onClose={cancel}>
       <form onSubmit={submit} className="form">
         <p className="prompt-text">{result.prompt}</p>
         <label className="field rupee-field">
@@ -327,8 +327,8 @@ function NeedsAmountSheet({ result, busy, resolve, cancel, notify }) {
           </div>
         </label>
         <div className="actions">
-          <button type="button" className="btn ghost" onClick={cancel}>Cancel</button>
-          <button type="submit" className="btn primary" disabled={busy}>Aage</button>
+          <button type="button" className="btn ghost" onClick={cancel}>{t("common.cancel")}</button>
+          <button type="submit" className="btn primary" disabled={busy}>{t("common.next")}</button>
         </div>
       </form>
     </Sheet>
@@ -336,11 +336,12 @@ function NeedsAmountSheet({ result, busy, resolve, cancel, notify }) {
 }
 
 function AnswerSheet({ result, onClose }) {
+  const { t } = useUi();
   return (
-    <Sheet title="Jawab" onClose={onClose}>
+    <Sheet title={t("answer.title")} onClose={onClose}>
       <p className="answer-text">{result.answer || result.prompt}</p>
       <div className="actions">
-        <button type="button" className="btn primary" onClick={onClose}>Theek hai</button>
+        <button type="button" className="btn primary" onClick={onClose}>{t("answer.ok")}</button>
       </div>
     </Sheet>
   );

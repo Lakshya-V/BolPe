@@ -492,6 +492,7 @@ input:focus, select:focus { border-color: var(--green); outline: none; box-shado
 .setting-block > p:last-child { margin-bottom: 0; }
 .setting-block.danger-zone { border: 1px solid #E8B4AE; border-radius: 12px; padding: 12px; background: rgba(248, 227, 224, 0.35); }
 .setting-block.danger-zone h3 { color: var(--crimson); }
+.display-seg button { flex: 1; min-height: 40px; padding: 5px 4px; font-size: 0.86rem; }
 
 /* Aligned rupee figures */
 .summary-card strong, .summary-meta, .feed b, .customer-main > b, .history-head b, .aging-mini, .stat b, .meter-label b,

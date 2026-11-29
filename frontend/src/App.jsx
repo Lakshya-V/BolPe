@@ -2,20 +2,22 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import Icon from "./components/Icon.jsx";
 import PinModal from "./components/PinModal.jsx";
+import { useUi } from "./i18n/UiLanguage.jsx";
 import Analytics from "./tabs/Analytics.jsx";
 import Customers from "./tabs/Customers.jsx";
 import Home from "./tabs/Home.jsx";
 import Settings from "./tabs/Settings.jsx";
 
 const TABS = [
-  { id: "home", label: "Home", icon: "home", Component: Home },
-  { id: "customers", label: "Customers", icon: "users", Component: Customers },
-  { id: "analytics", label: "Analytics", icon: "chart", Component: Analytics },
-  { id: "settings", label: "Settings", icon: "settings", Component: Settings },
+  { id: "home", icon: "home", Component: Home },
+  { id: "customers", icon: "users", Component: Customers },
+  { id: "analytics", icon: "chart", Component: Analytics },
+  { id: "settings", icon: "settings", Component: Settings },
 ];
 const PIN_TTL_MS = 2 * 60 * 1000; // verified PIN lives in memory only, briefly
 
 export default function App() {
+  const { t } = useUi();
   const [tab, setTab] = useState("home");
   const [health, setHealth] = useState(null);
   const [settings, setSettings] = useState(null);
@@ -77,24 +79,24 @@ export default function App() {
 
   return (
     <div className="shell">
-      {health?.status === "down" && <div className="offline-bar">Server se connect nahi ho paya</div>}
+      {health?.status === "down" && <div className="offline-bar">{t("app.offline")}</div>}
       <main className="screen" key={tab}>
         <Active {...shared} />
       </main>
 
       {tab !== "home" && (
-        <button type="button" className="voice-fab" aria-label="Bolkar command dijiye"
+        <button type="button" className="voice-fab" aria-label={t("app.voiceFab")}
           onClick={() => { setVoiceRequest(Date.now()); setTab("home"); }}>
           <Icon name="mic" size={26} />
         </button>
       )}
 
       <nav className="tabbar" aria-label="Main">
-        {TABS.map((t) => (
-          <button key={t.id} type="button" className={t.id === tab ? "active" : ""}
-            aria-current={t.id === tab ? "page" : undefined} onClick={() => setTab(t.id)}>
-            <Icon name={t.icon} />
-            <span>{t.label}</span>
+        {TABS.map(({ id, icon }) => (
+          <button key={id} type="button" className={id === tab ? "active" : ""}
+            aria-current={id === tab ? "page" : undefined} onClick={() => setTab(id)}>
+            <Icon name={icon} />
+            <span>{t(`nav.${id}`)}</span>
           </button>
         ))}
       </nav>

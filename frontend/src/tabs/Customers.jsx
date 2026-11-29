@@ -5,12 +5,14 @@ import ItemRates from "../components/ItemRates.jsx";
 import OfferCard from "../components/OfferCard.jsx";
 import ReminderSheet from "../components/ReminderSheet.jsx";
 import Sheet from "../components/Sheet.jsx";
+import { useUi } from "../i18n/UiLanguage.jsx";
 import { daysSince, quantity, rupees, timeAgo, validMobile } from "../format.js";
 import { listenOnce, recognitionSupported } from "../voice.js";
 
 export default function Customers({
   health, settings, refreshKey, refresh, notify, offerRequest, onOfferHandled,
 }) {
+  const { t } = useUi();
   const [query, setQuery] = useState("");
   const [customers, setCustomers] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -38,23 +40,23 @@ export default function Customers({
   return (
     <div className="customers">
       <header className="tab-head">
-        <h1>Customers</h1>
-        <p className="muted">{customers.length} log khate mein</p>
+        <h1>{t("nav.customers")}</h1>
+        <p className="muted">{t("customers.count", { n: customers.length })}</p>
       </header>
 
-      <section className="card filter-card" aria-label="Khojein aur filter">
+      <section className="card filter-card" aria-label={t("customers.filterRegion")}>
         <label className="search">
           <Icon name="search" size={18} />
           <input type="search" value={query} onChange={(e) => setQuery(e.target.value)}
-            placeholder="Naam, रमेश, ரமேஷ், B-12…" aria-label="Customer khojiye" />
+            placeholder={t("customers.search")} aria-label={t("customers.searchLabel")} />
         </label>
 
         <label className="toggle">
           <input type="checkbox" checked={doorstep} onChange={(e) => setDoorstep(e.target.checked)} />
           <span className="switch" aria-hidden="true" />
           <span>
-            <strong>Doorstep / House-No Collection</strong>
-            <small>Ghar jaakar vasooli · bina phone wale customers</small>
+            <strong>{t("customers.doorstep")}</strong>
+            <small>{t("customers.doorstepHint")}</small>
           </span>
         </label>
       </section>
@@ -62,13 +64,13 @@ export default function Customers({
       <OfferCard language={settings?.preferred_language === "en-IN" ? "en-IN" : "hi-IN"} notify={notify}
         request={offerRequest} onRequestHandled={onOfferHandled} refreshKey={refreshKey} />
 
-      <section className="customer-section" aria-label="Khata list">
+      <section className="customer-section" aria-label={t("customers.list")}>
         <div className="section-head">
-          <h2>Khata list</h2>
-          {!loading && <small>{shown.length} · {doorstep ? "ghar ke number se" : "sabse zyada baaki pehle"}</small>}
+          <h2>{t("customers.list")}</h2>
+          {!loading && <small>{shown.length} · {t(doorstep ? "customers.byHouse" : "customers.byDue")}</small>}
         </div>
-        {loading && <p className="muted">Load ho raha hai…</p>}
-        {!loading && shown.length === 0 && <p className="muted">Koi customer nahi mila</p>}
+        {loading && <p className="muted">{t("common.loading")}</p>}
+        {!loading && shown.length === 0 && <p className="muted">{t("customers.none")}</p>}
 
         <ul className="customer-list">
         {shown.map((c) => (
@@ -78,28 +80,30 @@ export default function Customers({
               <span className="customer-text">
                 <strong>{c.name}</strong>
                 <small>
-                  {[c.house && `🏠 ${c.house}`, c.tag, c.phone ? `+${c.phone}` : "Phone nahi"].filter(Boolean).join(" · ")}
+                  {[c.house && `🏠 ${c.house}`, c.tag, c.phone ? `+${c.phone}` : t("customers.noPhone")].filter(Boolean).join(" · ")}
                 </small>
                 {c.last_reminded_at && (
                   <span className="chip reminded">
-                    {daysSince(c.last_reminded_at) === 0 ? "Reminded today" : `Reminded ${daysSince(c.last_reminded_at)} days ago`}
+                    {daysSince(c.last_reminded_at) === 0
+                      ? t("customers.remindedToday")
+                      : t("customers.remindedDays", { n: daysSince(c.last_reminded_at) })}
                   </span>
                 )}
               </span>
               <b className={c.balance_paise > 0 ? "out" : c.balance_paise < 0 ? "in" : "muted"}>
-                {c.balance_paise < 0 ? `${rupees(-c.balance_paise)} adv` : rupees(c.balance_paise)}
+                {c.balance_paise < 0 ? t("customers.advance", { amount: rupees(-c.balance_paise) }) : rupees(c.balance_paise)}
               </b>
             </button>
             <div className="customer-actions">
               {c.phone ? (
                 c.balance_paise > 0 && (
                   <button type="button" className="btn small whatsapp" onClick={() => setReminderFor(c)}>
-                    <Icon name="whatsapp" size={16} /> Reminder
+                    <Icon name="whatsapp" size={16} /> {t("customers.reminder")}
                   </button>
                 )
               ) : (
                 <button type="button" className="btn small outline" onClick={() => setPhoneFor(c)}>
-                  <Icon name="phone" size={16} /> Phone jodiye
+                  <Icon name="phone" size={16} /> {t("customers.addPhone")}
                 </button>
               )}
             </div>
@@ -124,6 +128,7 @@ export default function Customers({
 }
 
 function PhoneSheet({ customer, notify, onClose, onSaved }) {
+  const { t } = useUi();
   const [phone, setPhone] = useState("");
   const [listening, setListening] = useState(false);
 
@@ -154,24 +159,24 @@ function PhoneSheet({ customer, notify, onClose, onSaved }) {
   }
 
   return (
-    <Sheet title={`${customer.name} ka phone`} onClose={onClose}>
+    <Sheet title={t("phone.title", { name: customer.name })} onClose={onClose}>
       <form className="form" onSubmit={save}>
         <label className="field">
-          <span>Mobile number</span>
+          <span>{t("phone.label")}</span>
           <div className="input-row">
             <input inputMode="tel" autoFocus placeholder="98765 43210" value={phone}
               onChange={(e) => setPhone(e.target.value)} />
             {recognitionSupported() && (
               <button type="button" className={`icon-btn mic-mini ${listening ? "on" : ""}`} onClick={listen}
-                disabled={listening} aria-label="Number boliye">
+                disabled={listening} aria-label={t("phone.speak")}>
                 <Icon name="mic" size={20} />
               </button>
             )}
           </div>
         </label>
         <div className="actions">
-          <button type="button" className="btn ghost" onClick={onClose}>Cancel</button>
-          <button type="submit" className="btn primary">Save</button>
+          <button type="button" className="btn ghost" onClick={onClose}>{t("common.cancel")}</button>
+          <button type="submit" className="btn primary">{t("common.save")}</button>
         </div>
       </form>
     </Sheet>
@@ -179,6 +184,7 @@ function PhoneSheet({ customer, notify, onClose, onSaved }) {
 }
 
 function HistorySheet({ customer, notify, onClose }) {
+  const { t } = useUi();
   const [detail, setDetail] = useState(null);
   useEffect(() => {
     api(`/api/customers/${customer.id}`).then(setDetail).catch((e) => notify(errorText(e), "error"));
@@ -186,11 +192,11 @@ function HistorySheet({ customer, notify, onClose }) {
 
   return (
     <Sheet title={customer.name} onClose={onClose} className="tall">
-      {!detail ? <p className="muted">Load ho raha hai…</p> : (
+      {!detail ? <p className="muted">{t("common.loading")}</p> : (
         <>
           <div className="history-head">
             <div>
-              <small>Balance</small>
+              <small>{t("history.balance")}</small>
               <b className={detail.balance_paise > 0 ? "out" : "in"}>{rupees(detail.balance_paise)}</b>
             </div>
             <div className="aging-mini">
@@ -204,9 +210,10 @@ function HistorySheet({ customer, notify, onClose }) {
               <li key={e.id} className={e.entry_type === "reversal" ? "reversed" : ""}>
                 <div>
                   <strong>
-                    {e.entry_type === "credit_sale" ? "Udhaar" : e.entry_type === "payment_received" ? "Jama" : "Undo"}
+                    {t(e.entry_type === "credit_sale" ? "entry.credit"
+                      : e.entry_type === "payment_received" ? "entry.payment" : "entry.undo")}
                   </strong>
-                  <span>{e.description || quantity(e.quantity_milli)} · {timeAgo(e.created_at)}</span>
+                  <span>{e.description || quantity(e.quantity_milli)} · {timeAgo(e.created_at, t)}</span>
                 </div>
                 <b className={e.amount_paise < 0 ? "in" : "out"}>
                   {e.amount_paise < 0 ? "−" : "+"}{rupees(Math.abs(e.amount_paise))}

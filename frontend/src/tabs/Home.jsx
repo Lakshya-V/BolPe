@@ -7,6 +7,7 @@ import Icon from "../components/Icon.jsx";
 import UndoBanner from "../components/UndoBanner.jsx";
 import VoiceFlow from "../components/VoiceFlow.jsx";
 import { exportCsv } from "../exportCsv.js";
+import { useUi } from "../i18n/UiLanguage.jsx";
 import { rupees, timeAgo } from "../format.js";
 import {
   MAX_SECONDS, chime, listenOnce, recognitionLanguage, recognitionSupported, recordAudio, recordingSupported, speak,
@@ -14,8 +15,6 @@ import {
 } from "../voice.js";
 
 const CHIP_IDS = ["cash_sale", "duplicate_name", "payment"];
-const GENDER_LABEL = { female: "Female", male: "Male" };
-const LANGUAGE_LABEL = { auto: "Auto", "en-IN": "English", "hi-IN": "Hindi", "ta-IN": "Tamil" };
 const HIGHLIGHT_MS = 1300; // slightly longer than the 1.2 s fade
 const POPUP_STATUSES = new Set(["ready", "disambiguate", "new_customer", "needs_amount", "answer"]);
 
@@ -23,6 +22,7 @@ export default function Home({
   health, settings, refreshKey, refresh, notify, goTo, withPin, forgetPin, voiceRequest, onVoiceRequestHandled,
   openOffer,
 }) {
+  const { t } = useUi();
   const [summary, setSummary] = useState(null);
   const [recent, setRecent] = useState([]);
   const [freshIds, setFreshIds] = useState(() => new Set()); // rows saved or undone just now
@@ -83,7 +83,7 @@ export default function Home({
   async function voiceExport() {
     forgetPin(); // a spoken export must never reuse a recently typed PIN
     try {
-      const done = await withPin("CSV backup ke liye PIN daaliye", exportCsv);
+      const done = await withPin(t("pinReason.csv"), exportCsv);
       if (done) notify("CSV backup download ho gaya");
     } catch (error) {
       notify(errorText(error), "error");
@@ -189,8 +189,8 @@ export default function Home({
     setUndo({
       groupId: saved.group_id,
       label: saved.customer
-        ? `${saved.customer.name} · naya balance ${rupees(saved.balance_paise)}`
-        : `Cash Sale ${rupees(saved.entries.reduce((sum, e) => sum + e.amount_paise, 0))}`,
+        ? t("home.newBalance", { name: saved.customer.name, amount: rupees(saved.balance_paise) })
+        : t("home.cashSaved", { amount: rupees(saved.entries.reduce((sum, e) => sum + e.amount_paise, 0)) }),
       deadline: Date.now() + durationMs,
       durationMs,
     });
@@ -226,48 +226,53 @@ export default function Home({
 
   return (
     <div className="home">
-      <section className="home-top" aria-label="Dukaan">
+      <section className="home-top" aria-label={t("home.region")}>
         <header className="shop-head">
           <div>
             <h1>{settings?.shop_name ?? "BolPe Khata"}</h1>
-            <p>{settings?.owner_name ? `${settings.owner_name} · Khata` : "Khata"}</p>
+            <p>{settings?.owner_name ? t("home.ownerLedger", { owner: settings.owner_name }) : t("home.ledger")}</p>
           </div>
         </header>
         <div className="status-row">
-          {health?.mock_mode && <span className="demo-badge">Demo Voice Mode (No API Key Required)</span>}
+          {health?.mock_mode && <span className="demo-badge">{t("home.demoBadge")}</span>}
           {health && !health.mock_mode && health.status === "ok" && (
             <span className="demo-badge">
-              {health.live_limit_reached ? "Aaj ki live limit poori · built-in voice" : "Sarvam live voice"}
+              {t(health.live_limit_reached ? "home.liveCapped" : "home.liveVoice")}
             </span>
           )}
           <span className="voice-pill">
             <SpeakingWave />
-            {settings ? `${GENDER_LABEL[settings.voice_gender]} · ${LANGUAGE_LABEL[settings.preferred_language]}` : "…"}
+            {settings
+              ? `${t(`gender.${settings.voice_gender}`)} · ${t(`voiceLang.${settings.preferred_language}`)}`
+              : "…"}
           </span>
         </div>
 
-        <div className="summary-card" aria-label="Kul udhaar">
-          <small>Kul baaki udhaar</small>
+        <div className="summary-card" aria-label={t("home.totalRegion")}>
+          <small>{t("home.outstanding")}</small>
           <strong>{summary ? rupees(summary.total_outstanding_paise) : "…"}</strong>
           <div className="summary-meta">
-            <span>{summary?.customers_with_dues ?? "–"} customers par baaki</span>
-            <span>Aaj: {rupees(summary?.today.credit_sales_paise ?? 0)} udhaar · {rupees(summary?.today.payments_paise ?? 0)} jama</span>
-            <span>Aaj ki cash bikri: {rupees(summary?.today.cash_sales_paise ?? 0)}</span>
+            <span>{t("home.withDues", { n: summary?.customers_with_dues ?? "–" })}</span>
+            <span>{t("home.today", {
+              credit: rupees(summary?.today.credit_sales_paise ?? 0),
+              paid: rupees(summary?.today.payments_paise ?? 0),
+            })}</span>
+            <span>{t("home.todayCash", { amount: rupees(summary?.today.cash_sales_paise ?? 0) })}</span>
           </div>
         </div>
       </section>
 
       {undo && <UndoBanner key={undo.groupId} undo={undo} onUndo={undoGroup} onExpire={() => setUndo(null)} />}
 
-      <section className="hero card" aria-label="Boliye ya likhiye">
+      <section className="hero card" aria-label={t("home.heroRegion")}>
         <div className="mic-zone">
           <button type="button" className={`mic-btn ${phase}`} onClick={toggleMic}
-            aria-label={phase === "listening" ? "Recording rokein" : "Bolkar entry likhiye"}>
+            aria-label={t(phase === "listening" ? "home.micStop" : "home.micStart")}>
             <Icon name={phase === "listening" ? "stop" : "mic"} size={46} strokeWidth={2.2} />
-            <span className="mic-label">{phase === "listening" ? `${secondsLeft}s` : phase === "processing" ? "…" : "बोलिए / Speak"}</span>
+            <span className="mic-label">{phase === "listening" ? `${secondsLeft}s` : phase === "processing" ? "…" : t("home.micLabel")}</span>
           </button>
           <p className="mic-hint">
-            {phase === "listening" ? "Sun rahe hain… dobara dabakar rokiye" : `Max ${MAX_SECONDS} second · Hindi, Hinglish, Tamil`}
+            {phase === "listening" ? t("home.listening") : t("home.micHint", { n: MAX_SECONDS })}
           </p>
           {phase === "listening" && (
             <div className="timer-track" aria-hidden="true">
@@ -276,7 +281,7 @@ export default function Home({
           )}
         </div>
 
-        <div className="chips" role="list" aria-label="Example prompts">
+        <div className="chips" role="list" aria-label={t("home.examples")}>
           {chips.map((preset) => (
             <button key={preset.id} type="button" role="listitem" className="chip-btn"
               disabled={phase !== "idle"} onClick={() => runPreset(preset)}>
@@ -287,26 +292,26 @@ export default function Home({
 
         <form className="text-entry" onSubmit={(e) => { e.preventDefault(); submitText(text); }}>
           <input ref={inputRef} value={text} onChange={(e) => setText(e.target.value)} maxLength={500}
-            placeholder="Ya likhiye: Ramesh ko 2 kilo cheeni" aria-label="Entry likhiye" />
-          <button type="submit" className="icon-btn send" disabled={!text.trim() || phase !== "idle"} aria-label="Bhejiye">
+            placeholder={t("home.placeholder")} aria-label={t("home.entryLabel")} />
+          <button type="submit" className="icon-btn send" disabled={!text.trim() || phase !== "idle"} aria-label={t("home.send")}>
             <Icon name="send" size={20} />
           </button>
         </form>
 
         <button type="button" className="btn outline wide cash-btn" disabled={phase !== "idle"}
           onClick={() => setCashOpen(true)}>
-          + Cash Sale
+          {t("home.cashSale")}
         </button>
 
         <PresetDrawer presets={presets} disabled={phase !== "idle"} onRun={runPreset} onEdit={editPreset} />
       </section>
 
-      <section className="recent card" aria-label="Haal ki entries">
+      <section className="recent card" aria-label={t("home.recent")}>
         <div className="section-head">
-          <h2>Haal ki entries</h2>
-          {recent.length > 0 && <small>{recent.length} nayi</small>}
+          <h2>{t("home.recent")}</h2>
+          {recent.length > 0 && <small>{t("home.recentCount", { n: recent.length })}</small>}
         </div>
-        {recent.length === 0 && <p className="muted">Abhi koi entry nahi</p>}
+        {recent.length === 0 && <p className="muted">{t("home.empty")}</p>}
         <ul className="feed">
           {recent.map((entry) => (
             <li key={entry.id}
@@ -315,8 +320,10 @@ export default function Home({
               <div>
                 <strong>{entry.customer_name}</strong>
                 <span>
-                  {entry.entry_type === "reversal" ? "Undo · " : ""}
-                  {entry.description || (entry.entry_type === "payment_received" ? "Payment" : "Saman")} · {timeAgo(entry.created_at)}
+                  {entry.entry_type === "reversal" ? t("home.undoPrefix") : ""}
+                  {entry.description
+                    || t(entry.entry_type === "payment_received" ? "home.paymentFallback" : "home.goodsFallback")}
+                  {" · "}{timeAgo(entry.created_at, t)}
                 </span>
               </div>
               <b className={entry.amount_paise < 0 || entry.entry_type === "cash_sale" ? "in" : "out"}>

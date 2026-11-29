@@ -1,9 +1,11 @@
 import { useState } from "react";
 import { api, errorText } from "../api.js";
+import { useUi } from "../i18n/UiLanguage.jsx";
 import Sheet from "./Sheet.jsx";
 
 /** Server-verified Shop PIN gate (X-Shop-Pin -> /api/settings/verify-pin). */
 export default function PinModal({ reason, onVerified, onCancel }) {
+  const { t } = useUi();
   const [pin, setPin] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -25,11 +27,11 @@ export default function PinModal({ reason, onVerified, onCancel }) {
   }
 
   return (
-    <Sheet title="Shop PIN" onClose={onCancel}>
+    <Sheet title={t("pin.title")} onClose={onCancel}>
       <form className="pin-form" onSubmit={submit}>
         <p className="muted">{reason}</p>
         <label className="pin-input">
-          <span className="sr-only">4 digit PIN</span>
+          <span className="sr-only">{t("pin.inputLabel")}</span>
           <input type="password" inputMode="numeric" autoComplete="off" maxLength={4} autoFocus
             value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, "").slice(0, 4))} />
           <span className="pin-dots" aria-hidden="true">
@@ -38,9 +40,9 @@ export default function PinModal({ reason, onVerified, onCancel }) {
         </label>
         {error && <p className="error-text" role="alert">{error}</p>}
         <div className="actions">
-          <button type="button" className="btn ghost" onClick={onCancel}>Cancel</button>
+          <button type="button" className="btn ghost" onClick={onCancel}>{t("common.cancel")}</button>
           <button type="submit" className="btn primary" disabled={busy || pin.length !== 4}>
-            {busy ? "Check ho raha hai…" : "Unlock"}
+            {t(busy ? "pin.checking" : "pin.unlock")}
           </button>
         </div>
       </form>

@@ -1,15 +1,17 @@
 import { useEffect, useState } from "react";
 import { api, errorText } from "../api.js";
 import { quantity, rupees } from "../format.js";
+import { useUi } from "../i18n/UiLanguage.jsx";
 
 const WINDOWS = [
-  { id: "today", label: "Aaj" },
-  { id: "last_7_days", label: "7 din" },
-  { id: "last_30_days", label: "30 din" },
+  { id: "today", labelKey: "analytics.today" },
+  { id: "last_7_days", labelKey: "analytics.week" },
+  { id: "last_30_days", labelKey: "analytics.month" },
 ];
 
 /** Shop metrics only — no API cost or accuracy telemetry is ever shown here. */
 export default function Analytics({ refreshKey, notify }) {
+  const { t } = useUi();
   const [data, setData] = useState(null);
   const [windowId, setWindowId] = useState("last_30_days");
 
@@ -17,11 +19,11 @@ export default function Analytics({ refreshKey, notify }) {
     api("/api/analytics/summary").then(setData).catch((e) => notify(errorText(e), "error"));
   }, [refreshKey, notify]);
 
-  if (!data) return <p className="muted pad">Load ho raha hai…</p>;
+  if (!data) return <p className="muted pad">{t("common.loading")}</p>;
 
   const win = data[windowId];
   const flowMax = Math.max(win.cash_sales_paise, win.credit_sales_paise, win.payments_paise, 1);
-  const periodLabel = WINDOWS.find((w) => w.id === windowId).label;
+  const periodLabel = t(WINDOWS.find((w) => w.id === windowId).labelKey);
   const aging = data.aging;
   const agingTotal = aging["0_7_days"] + aging["8_30_days"] + aging["30_plus_days"] || 1;
   const margin = data.margin_on_sales;
@@ -31,56 +33,58 @@ export default function Analytics({ refreshKey, notify }) {
   return (
     <div className="analytics">
       <header className="tab-head">
-        <h1>Analytics</h1>
-        <p className="muted">Dukaan ka hisaab</p>
+        <h1>{t("nav.analytics")}</h1>
+        <p className="muted">{t("analytics.subtitle")}</p>
       </header>
 
-      <div className="seg period-bar" role="tablist" aria-label="Samay">
+      <div className="seg period-bar" role="tablist" aria-label={t("analytics.periodLabel")}>
         {WINDOWS.map((w) => (
           <button key={w.id} type="button" role="tab" aria-selected={w.id === windowId}
-            className={w.id === windowId ? "on" : ""} onClick={() => setWindowId(w.id)}>{w.label}</button>
+            className={w.id === windowId ? "on" : ""} onClick={() => setWindowId(w.id)}>{t(w.labelKey)}</button>
         ))}
       </div>
 
       {/* Each tile names its own period: the selector above changes only sales and recovery. */}
       <div className="stat-row kpi-grid">
         <div className="stat total-card">
-          <small>Total Sales · {periodLabel}</small>
+          <small>{t("analytics.totalSales", { period: periodLabel })}</small>
           <b>{rupees(win.total_sales_paise)}</b>
-          <span>Cash + udhaar bikri</span>
+          <span>{t("analytics.totalSalesHint")}</span>
         </div>
         <div className="stat margin-card">
-          <small>{margin.label} · {margin.period_days} din</small>
+          <small>{t("analytics.marginTitle", {
+            label: t("analytics.marginLabel") ?? margin.label, n: margin.period_days,
+          })}</small>
           <b className="in">{rupees(margin.margin_paise)}</b>
-          <span>{rupees(margin.costed_sales_paise)} bikri par{marginPct !== null ? ` · ${marginPct}%` : ""}</span>
+          <span>{t("analytics.marginOn", { amount: rupees(margin.costed_sales_paise) })}{marginPct !== null ? ` · ${marginPct}%` : ""}</span>
         </div>
         <div className="stat">
-          <small>Kul baaki · abhi</small>
+          <small>{t("analytics.dueNow")}</small>
           <b className="out">{rupees(data.total_outstanding_paise)}</b>
-          <span>{data.customers_with_dues} customers</span>
+          <span>{t("analytics.customersN", { n: data.customers_with_dues })}</span>
         </div>
         <div className="stat">
-          <small>Advance jama · abhi</small>
+          <small>{t("analytics.advanceNow")}</small>
           <b className="in">{rupees(data.total_advance_paise)}</b>
-          <span>{data.active_customers} active</span>
+          <span>{t("analytics.activeN", { n: data.active_customers })}</span>
         </div>
       </div>
-      <p className="kpi-note">{margin.note}</p>
+      <p className="kpi-note">{t("analytics.marginNote") ?? margin.note}</p>
 
       <section className="card">
-        <h2>Bikri &amp; Vasooli · {periodLabel}</h2>
-        <Meter label="Cash bikri" value={win.cash_sales_paise} max={flowMax} tone="green" />
-        <Meter label="Udhaar diya (Credit)" value={win.credit_sales_paise} max={flowMax} tone="out" />
-        <Meter label="Vasooli (Recovery)" value={win.payments_paise} max={flowMax} tone="in" />
+        <h2>{t("analytics.flowTitle", { period: periodLabel })}</h2>
+        <Meter label={t("analytics.cashSales")} value={win.cash_sales_paise} max={flowMax} tone="green" />
+        <Meter label={t("analytics.creditGiven")} value={win.credit_sales_paise} max={flowMax} tone="out" />
+        <Meter label={t("analytics.recovery")} value={win.payments_paise} max={flowMax} tone="in" />
         <p className="muted small">
           {win.credit_sales_paise > 0
-            ? `Recovery ratio ${Math.round((win.payments_paise / win.credit_sales_paise) * 100)}%`
-            : "Is samay mein koi udhaar nahi"}
+            ? t("analytics.recoveryRatio", { n: Math.round((win.payments_paise / win.credit_sales_paise) * 100) })
+            : t("analytics.noCredit")}
         </p>
       </section>
 
       <section className="card">
-        <h2>Purana udhaar (Overdue)</h2>
+        <h2>{t("analytics.overdue")}</h2>
         <div className="stacked" aria-hidden="true">
           <span className="b0" style={{ flexGrow: aging["0_7_days"] / agingTotal }} />
           <span className="b1" style={{ flexGrow: aging["8_30_days"] / agingTotal }} />
@@ -94,8 +98,8 @@ export default function Analytics({ refreshKey, notify }) {
       </section>
 
       <section className="card">
-        <h2>Top-selling hero items</h2>
-        {data.top_items.length === 0 && <p className="muted small">Abhi item-wise bikri nahi</p>}
+        <h2>{t("analytics.topItems")}</h2>
+        {data.top_items.length === 0 && <p className="muted small">{t("analytics.noItems")}</p>}
         {data.top_items.map((item) => (
           <Meter key={item.item_id} label={`${item.name} · ${quantity(item.quantity_milli, item.unit)}`}
             value={item.sales_paise} max={topItemMax} tone="green" />
@@ -103,8 +107,8 @@ export default function Analytics({ refreshKey, notify }) {
       </section>
 
       <section className="card">
-        <h2>Top 5 overdue customers</h2>
-        {data.top_overdue_customers.length === 0 && <p className="muted small">Koi overdue nahi 🎉</p>}
+        <h2>{t("analytics.topOverdue")}</h2>
+        {data.top_overdue_customers.length === 0 && <p className="muted small">{t("analytics.noOverdue")}</p>}
         <ol className="rank">
           {data.top_overdue_customers.map((c) => (
             <li key={c.id}>

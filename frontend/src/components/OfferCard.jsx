@@ -1,18 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errorText } from "../api.js";
+import { useUi } from "../i18n/UiLanguage.jsx";
 import DemoNotice from "./DemoNotice.jsx";
 import Icon from "./Icon.jsx";
 
 const TEMPLATES = [
-  { id: "festival", label: "Festival Offer" },
-  { id: "weekend", label: "Weekend Discount" },
-  { id: "new_stock", label: "New Stock Arrived" },
+  { id: "festival", labelKey: "offers.festival" },
+  { id: "weekend", labelKey: "offers.weekend" },
+  { id: "new_stock", labelKey: "offers.newStock" },
 ];
 const BARE_NUMBER = /^\d+(\.\d+)?$/;
 const EMPTY = { occasion: "", discount: "", item: "" };
 
 /** WhatsApp broadcast: builds one link per customer; the shopkeeper sends each by hand. */
 export default function OfferCard({ language, notify, request, onRequestHandled, refreshKey }) {
+  const { t } = useUi();
   const [template, setTemplate] = useState(null);
   const [fields, setFields] = useState(EMPTY);
   const [offerLanguage, setOfferLanguage] = useState(null);
@@ -87,12 +89,12 @@ export default function OfferCard({ language, notify, request, onRequestHandled,
 
   return (
     <section ref={card} className="card offer-card">
-      <h2>Offers &amp; Festival Broadcast</h2>
+      <h2>{t("offers.title")}</h2>
       <div className="offer-templates">
-        {TEMPLATES.map((t) => (
-          <button key={t.id} type="button" aria-pressed={template === t.id} className={template === t.id ? "on" : ""}
-            onClick={() => { setTemplate(template === t.id ? null : t.id); setOfferLanguage(null); clearResult(); }}>
-            {t.label}
+        {TEMPLATES.map(({ id, labelKey }) => (
+          <button key={id} type="button" aria-pressed={template === id} className={template === id ? "on" : ""}
+            onClick={() => { setTemplate(template === id ? null : id); setOfferLanguage(null); clearResult(); }}>
+            {t(labelKey)}
           </button>
         ))}
       </div>
@@ -100,12 +102,12 @@ export default function OfferCard({ language, notify, request, onRequestHandled,
       <form className="offer-form" onSubmit={(e) => { e.preventDefault(); if (ready) build(template, fields, lang); }}>
         {template === "festival" && (
           <input value={fields.occasion} maxLength={40} onChange={update("occasion")}
-            placeholder="Tyohaar (jaise Diwali)" aria-label="Tyohaar" />
+            placeholder={t("offers.occasionPlaceholder")} aria-label={t("offers.occasion")} />
         )}
         <input value={fields.item} maxLength={40} onChange={update("item")}
-          placeholder="Item Name (optional)" aria-label="Item Name" />
+          placeholder={t("offers.itemPlaceholder")} aria-label={t("offers.itemLabel")} />
         {shopItems.length > 0 && (
-          <div className="item-picks" role="group" aria-label="Dukaan ke item">
+          <div className="item-picks" role="group" aria-label={t("offers.shopItems")}>
             {shopItems.map((i) => (
               <button key={i.id} type="button" className={fields.item === i.name ? "on" : ""}
                 aria-pressed={fields.item === i.name}
@@ -117,9 +119,9 @@ export default function OfferCard({ language, notify, request, onRequestHandled,
         )}
         <div className="input-row">
           <input value={fields.discount} maxLength={40} onChange={update("discount")}
-            placeholder="10% ya ₹5 off" aria-label="Discount or offer" />
+            placeholder={t("offers.discountPlaceholder")} aria-label={t("offers.discountLabel")} />
           <button type="submit" className="btn primary" disabled={busy || !ready}>
-            {busy ? "…" : "Links banayein"}
+            {busy ? "…" : t("offers.build")}
           </button>
         </div>
       </form>
@@ -128,24 +130,25 @@ export default function OfferCard({ language, notify, request, onRequestHandled,
         <>
           <DemoNotice demo={result.mock_mode} phones={result.recipients.map((r) => r.phone)} />
           {result.recipients.length === 0 ? (
-            <p className="muted small">Phone number wale customers abhi nahi hain.</p>
+            <p className="muted small">{t("offers.noRecipients")}</p>
           ) : (
             <>
               <p className="offer-preview">{result.recipients[0].message}</p>
               <p className="muted small">
-                {result.recipients.length} customers
-                {result.skipped_no_phone ? ` · ${result.skipped_no_phone} bina phone` : ""} · har ek ko alag Send karein
+                {t("offers.count", { n: result.recipients.length })}
+                {result.skipped_no_phone ? t("offers.skipped", { n: result.skipped_no_phone }) : ""}
+                {t("offers.sendEach")}
               </p>
               <ul className="offer-list">
                 {result.recipients.map((r) => (
                   <li key={r.customer_id}>
                     <span>
                       <strong>{r.name}</strong>
-                      <small>+{r.phone}{opened.has(r.customer_id) ? " · WhatsApp khola" : ""}</small>
+                      <small>+{r.phone}{opened.has(r.customer_id) ? t("offers.opened") : ""}</small>
                     </span>
                     <a className="btn small whatsapp" href={r.wa_link} target="_blank" rel="noopener noreferrer"
                       onClick={() => setOpened((set) => new Set(set).add(r.customer_id))}>
-                      <Icon name="whatsapp" size={15} /> Send on WhatsApp
+                      <Icon name="whatsapp" size={15} /> {t("offers.send")}
                     </a>
                   </li>
                 ))}

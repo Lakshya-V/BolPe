@@ -1,9 +1,11 @@
 import { useEffect, useRef } from "react";
 import Icon from "./Icon.jsx";
 import SpeakingWave from "./SpeakingWave.jsx";
+import { useUi } from "../i18n/UiLanguage.jsx";
 
 /** Bottom sheet dialog, constrained to the 390px phone shell. */
 export default function Sheet({ title, onClose, children, className = "" }) {
+  const { t } = useUi();
   const ref = useRef(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
@@ -24,7 +26,7 @@ export default function Sheet({ title, onClose, children, className = "" }) {
           <h2>{title}</h2>
           <SpeakingWave />
           {onClose && (
-            <button type="button" className="icon-btn" aria-label="Band karein" onClick={onClose}>
+            <button type="button" className="icon-btn" aria-label={t("common.close")} onClick={onClose}>
               <Icon name="close" size={20} />
             </button>
           )}

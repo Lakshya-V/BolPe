@@ -5,12 +5,15 @@ import Icon from "../components/Icon.jsx";
 import Sheet from "../components/Sheet.jsx";
 import SpeakingWave from "../components/SpeakingWave.jsx";
 import { exportCsv } from "../exportCsv.js";
+import { useUi } from "../i18n/UiLanguage.jsx";
+import { UI_LANGUAGES } from "../i18n/uiStrings.js";
 import { rupees } from "../format.js";
 import { speak } from "../voice.js";
 
-const GENDERS = [{ id: "female", label: "Female" }, { id: "male", label: "Male" }];
+const GENDERS = ["female", "male"];
+// Spoken-language choices keep their own names; only "Auto" follows the Display Language.
 const LANGUAGE_OPTIONS = [
-  { id: "auto", label: "Auto (jaisa aap bolein)" },
+  { id: "auto" },
   { id: "en-IN", label: "English" },
   { id: "hi-IN", label: "Hindi / हिन्दी" },
   { id: "ta-IN", label: "Tamil / தமிழ்" },
@@ -19,6 +22,7 @@ const LANGUAGE_OPTIONS = [
 const UPI_PATTERN = /^[A-Za-z0-9._-]{2,256}@[A-Za-z]{2,64}$/;
 
 export default function Settings({ settings, health, refresh, notify, withPin, forgetPin }) {
+  const { t, lang, setLang } = useUi();
   const [upi, setUpi] = useState("");
   const [shopName, setShopName] = useState("");
   const [ownerName, setOwnerName] = useState("");
@@ -58,7 +62,7 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
 
   const saveUpi = () => {
     if (!UPI_PATTERN.test(upi.trim())) return notify("UPI ID aisa hona chahiye: naam@bank", "warn");
-    return guarded("UPI ID badalne ke liye PIN daaliye", async (pin) => {
+    return guarded(t("pinReason.upi"), async (pin) => {
       await api("/api/settings/upi", { method: "PUT", pin, body: { upi_id: upi.trim() } });
       refresh();
       return true;
@@ -71,7 +75,7 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
   const saveProfile = (event) => {
     event.preventDefault();
     if (!shopName.trim() || !ownerName.trim()) return notify("Dukaan aur maalik ka naam daaliye", "warn");
-    return guarded("Dukaan ka naam badalne ke liye PIN daaliye", async (pin) => {
+    return guarded(t("pinReason.profile"), async (pin) => {
       await api("/api/settings/profile", {
         method: "PUT", pin, body: { shop_name: shopName.trim(), owner_name: ownerName.trim() },
       });
@@ -81,17 +85,17 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
   };
 
   const startPinChange = () =>
-    guarded("PIN badalne ke liye purana PIN daaliye", async (pin) => {
+    guarded(t("pinReason.pin"), async (pin) => {
       setChangingPin(pin);
       return true;
     });
 
-  const downloadCsv = () => guarded("CSV backup ke liye PIN daaliye", exportCsv, "CSV backup download ho gaya");
+  const downloadCsv = () => guarded(t("pinReason.csv"), exportCsv, "CSV backup download ho gaya");
 
   async function resetShop() {
     setResetOpen(false);
     forgetPin(); // wiping the shop always asks for the PIN again
-    await guarded("Dukaan ka poora data mitane ke liye PIN daaliye", async (pin) => {
+    await guarded(t("pinReason.reset"), async (pin) => {
       await api("/api/settings/reset-demo", { method: "POST", pin });
       setDeleteId("");
       refresh();
@@ -114,7 +118,7 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
 
   const target = customers.find((c) => String(c.id) === deleteId);
   const anonymize = () =>
-    guarded("Customer hatane ke liye PIN daaliye", async (pin) => {
+    guarded(t("pinReason.remove"), async (pin) => {
       const result = await api(`/api/customers/${target.id}?confirm=${target.balance_paise !== 0}`, {
         method: "DELETE", pin,
       });
@@ -127,70 +131,88 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
   return (
     <div className="settings">
       <header className="tab-head">
-        <h1>Settings</h1>
+        <h1>{t("nav.settings")}</h1>
         <p className="muted">{settings?.shop_name}</p>
       </header>
 
-      <section className="card settings-group" aria-label="Dukaan Profile">
-        <h2>Dukaan Profile</h2>
+      <section className="card settings-group" aria-label={t("settings.profile")}>
+        <h2>{t("settings.profile")}</h2>
         <form className="form profile-form" onSubmit={saveProfile}>
           <label className="field">
-            <span>Dukaan ka naam</span>
+            <span>{t("settings.shopName")}</span>
             <input value={shopName} maxLength={60} onChange={(e) => setShopName(e.target.value)} />
           </label>
           <label className="field">
-            <span>Maalik ka naam</span>
+            <span>{t("settings.ownerName")}</span>
             <input value={ownerName} maxLength={60} onChange={(e) => setOwnerName(e.target.value)} />
           </label>
           <button type="submit" className="btn primary" disabled={!settings || profileUnchanged}>
-            Naam save karein
+            {t("settings.saveName")}
           </button>
         </form>
         <dl className="kv">
-          <dt>Voice</dt><dd>{health?.mock_mode ? "Demo Voice Mode (No API Key Required)" : "Sarvam live"}</dd>
+          <dt>{t("settings.voiceStatus")}</dt><dd>{t(health?.mock_mode ? "home.demoBadge" : "settings.sarvamLive")}</dd>
         </dl>
       </section>
 
-      <section className="card settings-group" aria-label="Voice and Language">
+      <section className="card settings-group" aria-label={t("settings.languageCard")}>
         <div className="section-head">
-          <h2>Voice &amp; Language</h2>
+          <h2>{t("settings.languageCard")}</h2>
           <SpeakingWave />
         </div>
-        <div className="seg seg-wide" role="radiogroup" aria-label="Awaaz">
-          {GENDERS.map((g) => (
-            <button key={g.id} type="button" role="radio" aria-checked={settings?.voice_gender === g.id}
-              className={settings?.voice_gender === g.id ? "on" : ""} onClick={() => saveVoice({ voice_gender: g.id })}>
-              {g.label}
-            </button>
-          ))}
+
+        {/* Screen text only: saved on this device, never sent to the server. */}
+        <div className="setting-block display-language">
+          <h3>{t("settings.displayTitle")}</h3>
+          <div className="seg display-seg" role="group" aria-label={t("settings.displayTitle")}>
+            {UI_LANGUAGES.map((option) => (
+              <button key={option.id} type="button" lang={option.htmlLang} aria-pressed={lang === option.id}
+                className={lang === option.id ? "on" : ""} onClick={() => setLang(option.id)}>
+                {option.label}
+              </button>
+            ))}
+          </div>
+          <p className="muted small">{t("settings.displayHint")}</p>
         </div>
-        <label className="field voice-language">
-          <span>Bolne ki bhasha</span>
-          <select value={settings?.preferred_language ?? "auto"}
-            onChange={(e) => saveVoice({ preferred_language: e.target.value })}>
-            {LANGUAGE_OPTIONS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
-          </select>
-        </label>
-        <p className="muted small">
-          Demo mode mein awaaz aapke phone ya browser ki Indian voices par nirbhar hai. Tamil jawab abhi English mein bole jaate hain.
-        </p>
+
+        <div className="setting-block voice-settings">
+          <h3>{t("settings.voiceTitle")}</h3>
+          <div className="seg seg-wide" role="radiogroup" aria-label={t("settings.speaker")}>
+            {GENDERS.map((g) => (
+              <button key={g} type="button" role="radio" aria-checked={settings?.voice_gender === g}
+                className={settings?.voice_gender === g ? "on" : ""} onClick={() => saveVoice({ voice_gender: g })}>
+                {t(`gender.${g}`)}
+              </button>
+            ))}
+          </div>
+          <label className="field voice-language">
+            <span>{t("settings.voiceLanguage")}</span>
+            <select value={settings?.preferred_language ?? "auto"}
+              onChange={(e) => saveVoice({ preferred_language: e.target.value })}>
+              {LANGUAGE_OPTIONS.map((o) => (
+                <option key={o.id} value={o.id}>{o.label ?? t("settings.autoOption")}</option>
+              ))}
+            </select>
+          </label>
+          <p className="muted small">{t("settings.voiceNote")}</p>
+        </div>
       </section>
 
-      <section className="card settings-group" aria-label="UPI and Security">
-        <h2>UPI &amp; Security</h2>
+      <section className="card settings-group" aria-label={t("settings.upiCard")}>
+        <h2>{t("settings.upiCard")}</h2>
 
         <div className="setting-block">
-          <h3>UPI ID</h3>
+          <h3>{t("settings.upiId")}</h3>
           <div className="input-row">
-            <input value={upi} onChange={(e) => setUpi(e.target.value)} placeholder="dukaan@upi" aria-label="UPI ID" />
+            <input value={upi} onChange={(e) => setUpi(e.target.value)} placeholder="dukaan@upi" aria-label={t("settings.upiId")} />
             <button type="button" className="btn primary" onClick={saveUpi} disabled={upi.trim() === (savedUpi ?? "")}>
-              Save
+              {t("common.save")}
             </button>
           </div>
           {qr && (
             <figure className="qr">
-              <img src={qr} alt={`UPI QR for ${savedUpi}`} width="200" height="200" />
-              <figcaption>{savedUpi} · scan karke payment</figcaption>
+              <img src={qr} alt={t("settings.qrAlt", { upi: savedUpi })} width="200" height="200" />
+              <figcaption>{t("settings.qrCaption", { upi: savedUpi })}</figcaption>
             </figure>
           )}
         </div>
@@ -198,74 +220,73 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
         <div className="setting-block">
           <div className="row-between">
             <div>
-              <h3>Shop PIN</h3>
-              <p className="pin-mask" aria-label="PIN chhupa hua hai">••••</p>
+              <h3>{t("settings.shopPin")}</h3>
+              <p className="pin-mask" aria-label={t("settings.pinHidden")}>••••</p>
             </div>
             <button type="button" className="btn outline" onClick={startPinChange}>
-              <Icon name="lock" size={16} /> PIN badlein
+              <Icon name="lock" size={16} /> {t("settings.changePin")}
             </button>
           </div>
-          <p className="muted small">Export, dukaan ka naam ya UPI badalna aur customer hatana PIN ke bina nahi hoga.</p>
+          <p className="muted small">{t("settings.pinNote")}</p>
         </div>
       </section>
 
-      <section className="card settings-group" aria-label="Data and Reset">
-        <h2>Data &amp; Reset</h2>
+      <section className="card settings-group" aria-label={t("settings.dataCard")}>
+        <h2>{t("settings.dataCard")}</h2>
 
         <div className="setting-block">
-          <h3>Backup</h3>
+          <h3>{t("settings.backup")}</h3>
           <button type="button" className="btn outline wide" onClick={downloadCsv}>
-            <Icon name="download" size={18} /> CSV backup download
+            <Icon name="download" size={18} /> {t("settings.csv")}
           </button>
         </div>
 
         <div className="setting-block">
-          <h3>Customer hatayein</h3>
-          <p className="muted small">Naam aur phone mita diye jaate hain; ledger history surakshit rehti hai.</p>
+          <h3>{t("settings.removeCustomer")}</h3>
+          <p className="muted small">{t("settings.removeNote")}</p>
           <select value={deleteId} onChange={(e) => { setDeleteId(e.target.value); setAckBalance(false); }}
-            aria-label="Customer chuniye">
-            <option value="">Customer chuniye…</option>
+            aria-label={t("settings.chooseCustomer")}>
+            <option value="">{t("settings.chooseCustomerOption")}</option>
             {customers.map((c) => <option key={c.id} value={c.id}>{c.label} · {rupees(c.balance_paise)}</option>)}
           </select>
           {target && target.balance_paise !== 0 && (
             <div className="warn-box">
-              <p>{target.name} ka balance {rupees(target.balance_paise)} abhi baaki hai.</p>
+              <p>{t("settings.balanceDue", { name: target.name, amount: rupees(target.balance_paise) })}</p>
               <label className="check">
                 <input type="checkbox" checked={ackBalance} onChange={(e) => setAckBalance(e.target.checked)} />
-                Haan, baaki ke saath anonymize karein
+                {t("settings.ackBalance")}
               </label>
             </div>
           )}
           <button type="button" className="btn danger" onClick={anonymize}
             disabled={!target || (target.balance_paise !== 0 && !ackBalance)}>
-            Anonymize customer
+            {t("settings.anonymize")}
           </button>
         </div>
 
         <div className="setting-block danger-zone">
-          <h3>Nayi dukaan shuru karein</h3>
-          <p className="muted small">Demo data hata kar khaali khata. Yeh wapas nahi ho sakta.</p>
+          <h3>{t("settings.newShop")}</h3>
+          <p className="muted small">{t("settings.newShopNote")}</p>
           <button type="button" className="btn danger wide" onClick={() => setResetOpen(true)}>
-            Fresh Shop Reset
+            {t("settings.reset")}
           </button>
         </div>
       </section>
 
       {resetOpen && (
-        <Sheet title="Sab kuch mitayein?" onClose={() => setResetOpen(false)}>
+        <Sheet title={t("reset.title")} onClose={() => setResetOpen(false)}>
           <p className="warn-box" role="alert">
-            Saare customers, poora ledger aur sales ka hisaab hamesha ke liye mit jayega.
-            Stock tracking aur UPI ID bhi hat jayenge.
+            {t("reset.warning")}
           </p>
           <p className="muted small">
-            Item, rate, dukaan ka naam (baad mein badal sakte hain) aur PIN rahenge. Zaroorat ho to pehle CSV backup lijiye.
+            {t("reset.kept")}
           </p>
           <button type="button" className="btn outline wide" onClick={downloadCsv}>
-            <Icon name="download" size={18} /> Pehle CSV backup
+            <Icon name="download" size={18} /> {t("reset.backupFirst")}
           </button>
           <div className="actions">
-            <button type="button" className="btn ghost" onClick={() => setResetOpen(false)}>Cancel</button>
-            <button type="button" className="btn danger reset-confirm" onClick={resetShop}>Haan, sab mitayein</button>
+            <button type="button" className="btn ghost" onClick={() => setResetOpen(false)}>{t("common.cancel")}</button>
+            <button type="button" className="btn danger reset-confirm" onClick={resetShop}>{t("reset.confirm")}</button>
           </div>
         </Sheet>
       )}
@@ -280,6 +301,7 @@ export default function Settings({ settings, health, refresh, notify, withPin, f
 }
 
 function ChangePinSheet({ currentPin, notify, onClose, onDone }) {
+  const { t } = useUi();
   const [pin, setPin] = useState("");
   const [again, setAgain] = useState("");
   const clean = (v) => v.replace(/\D/g, "").slice(0, 4);
@@ -297,21 +319,21 @@ function ChangePinSheet({ currentPin, notify, onClose, onDone }) {
   }
 
   return (
-    <Sheet title="Naya PIN" onClose={onClose}>
+    <Sheet title={t("pin.newTitle")} onClose={onClose}>
       <form className="form" onSubmit={submit}>
         <label className="field">
-          <span>Naya 4-ank PIN</span>
+          <span>{t("pin.newLabel")}</span>
           <input type="password" inputMode="numeric" autoComplete="new-password" autoFocus maxLength={4}
             value={pin} onChange={(e) => setPin(clean(e.target.value))} />
         </label>
         <label className="field">
-          <span>Dobara daaliye</span>
+          <span>{t("pin.again")}</span>
           <input type="password" inputMode="numeric" autoComplete="new-password" maxLength={4}
             value={again} onChange={(e) => setAgain(clean(e.target.value))} />
         </label>
         <div className="actions">
-          <button type="button" className="btn ghost" onClick={onClose}>Cancel</button>
-          <button type="submit" className="btn primary">Save PIN</button>
+          <button type="button" className="btn ghost" onClick={onClose}>{t("common.cancel")}</button>
+          <button type="submit" className="btn primary">{t("pin.savePin")}</button>
         </div>
       </form>
     </Sheet>

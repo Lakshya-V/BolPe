@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import Icon from "./Icon.jsx";
+import { useUi } from "../i18n/UiLanguage.jsx";
 
 /** Live countdown for the 10-second group undo window. */
 export default function UndoBanner({ undo, onUndo, onExpire }) {
+  const { t } = useUi();
   const [now, setNow] = useState(Date.now());
   // If the banner mounts late, the CSS animation starts part-way through.
   const [elapsedAtMount] = useState(() => Math.max(0, undo.durationMs - (undo.deadline - Date.now())));
@@ -19,11 +21,11 @@ export default function UndoBanner({ undo, onUndo, onExpire }) {
   return (
     <div className="undo-banner" role="status">
       <div className="undo-text">
-        <strong>Entry likh di ✓</strong>
+        <strong>{t("undo.saved")}</strong>
         <span>{undo.label}</span>
       </div>
       <button type="button" className="btn undo-btn" onClick={() => onUndo(undo.groupId)} disabled={undo.busy}>
-        <Icon name="undo" size={18} /> Undo ({seconds}s)
+        <Icon name="undo" size={18} /> {t("undo.button", { n: seconds })}
       </button>
       {/* The animation drives the bar; with reduced motion it is off and the transform steps instead. */}
       <span className="undo-progress" aria-hidden="true" style={{

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, errorText } from "../api.js";
 import { paiseToInput, quantity, quantityToMilli, rupeesToPaise } from "../format.js";
+import { useUi } from "../i18n/UiLanguage.jsx";
 
 const UNIT_LABEL = { kg: "kg", l: "litre", pc: "pc" };
 const draftFor = (item) => ({
@@ -9,6 +10,7 @@ const draftFor = (item) => ({
 
 /** Collapsible drawer: selling / cost rates and opt-in stock tracking per item. */
 export default function ItemRates({ notify, refreshKey }) {
+  const { t } = useUi();
   const [items, setItems] = useState([]);
   const [drafts, setDrafts] = useState({});
   const [busyId, setBusyId] = useState(null);
@@ -66,45 +68,45 @@ export default function ItemRates({ notify, refreshKey }) {
   return (
     <details className="card rates">
       <summary>
-        Item Rates <small>&amp; stock (optional)</small>
-        {lowCount > 0 && <span className="chip amber">{lowCount} low stock</span>}
+        {t("rates.title")} <small>{t("rates.subtitle")}</small>
+        {lowCount > 0 && <span className="chip amber">{t("rates.lowCount", { n: lowCount })}</span>}
       </summary>
       <ul>
         {items.map((item) => (
           <li key={item.id}>
             <strong>{item.name} <small>/ {UNIT_LABEL[item.unit]}</small></strong>
             <label>
-              <span>Rate ₹</span>
+              <span>{t("rates.rate")}</span>
               <input inputMode="decimal" value={drafts[item.id]?.price ?? ""} placeholder="—"
                 onChange={(e) => setDraft(item.id, "price", e.target.value)} />
             </label>
             <label>
-              <span>Cost ₹</span>
+              <span>{t("rates.cost")}</span>
               <input inputMode="decimal" value={drafts[item.id]?.cost ?? ""} placeholder="—"
                 onChange={(e) => setDraft(item.id, "cost", e.target.value)} />
             </label>
-            <button type="button" className="btn small outline" onClick={() => saveRates(item)}>Save</button>
+            <button type="button" className="btn small outline" onClick={() => saveRates(item)}>{t("common.save")}</button>
 
             <div className="stock-row">
               <label className="toggle compact">
                 <input type="checkbox" checked={item.is_tracked} disabled={busyId === item.id}
-                  onChange={() => toggleTracking(item)} aria-label={`Track Stock: ${item.name}`} />
+                  onChange={() => toggleTracking(item)} aria-label={t("rates.trackLabel", { name: item.name })} />
                 <span className="switch" aria-hidden="true" />
-                <span>Track Stock</span>
+                <span>{t("rates.track")}</span>
               </label>
               {item.is_tracked && (
                 <span className="stock-badges">
-                  <span className="chip stock-count">Stock: {quantity(item.stock_milli, item.unit)}</span>
-                  {item.is_low_stock && <span className="chip amber">Low Stock</span>}
+                  <span className="chip stock-count">{t("rates.stock", { amount: quantity(item.stock_milli, item.unit) })}</span>
+                  {item.is_low_stock && <span className="chip amber">{t("rates.low")}</span>}
                 </span>
               )}
             </div>
             {item.is_tracked && (
               <form className="stock-add" onSubmit={(e) => addStock(e, item)}>
-                <input inputMode="decimal" value={drafts[item.id]?.add ?? ""} aria-label={`Add stock: ${item.name}`}
-                  placeholder={`Naya maal (${UNIT_LABEL[item.unit]})`}
+                <input inputMode="decimal" value={drafts[item.id]?.add ?? ""} aria-label={t("rates.addLabel", { name: item.name })}
+                  placeholder={t("rates.addPlaceholder", { unit: UNIT_LABEL[item.unit] })}
                   onChange={(e) => setDraft(item.id, "add", e.target.value)} />
-                <button type="submit" className="btn small primary" disabled={busyId === item.id}>+ Stock</button>
+                <button type="submit" className="btn small primary" disabled={busyId === item.id}>{t("rates.addButton")}</button>
               </form>
             )}
           </li>
