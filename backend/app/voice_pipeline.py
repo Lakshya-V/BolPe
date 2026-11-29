@@ -921,7 +921,11 @@ def audio_duration_seconds(audio: bytes, declared_ms: int | None) -> float | Non
 
 _SARVAM_BASE = "https://api.sarvam.ai"
 _OPENAI_CHAT = "https://api.openai.com/v1/chat/completions"
-_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bolpe-upstream")
+# A timed-out call keeps its worker thread until httpx gives up, so speech gets its own pool:
+# slow STT / LLM calls must never leave a reply's audio queued behind them, and vice versa.
+_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="bolpe-upstream")
+_TTS_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bolpe-tts")
+_HTTP: httpx.Client | None = None
 ROUTER_INTENTS = (
     "navigate", "change_ui_language", "change_voice", "record_udhaar", "record_cash", "record_payment",
     "stock_update", "stock_query", "send_reminder", "broadcast_offer", "business_qa", "add_customer",
@@ -941,7 +945,9 @@ _ROUTER_SYSTEM_PROMPT = (
     "with no account. Keep every name, item, quantity and amount exactly as spoken. Never add or guess "
     "numbers, items or names. If unsure, use unknown."
 )
-_ROUTER_MAX_TOKENS = 1024
+# The route is a small JSON object (~60 tokens) and reasoning is switched off, so keep replies short
+# and fast. If the endpoint ever reasons anyway, the reply comes back empty and the parser's reading is used.
+_ROUTER_MAX_TOKENS = 180
 
 
 def live_voice_enabled() -> bool:
@@ -962,18 +968,34 @@ def llm_available() -> bool:
     return bool(config.SARVAM_API_KEY)
 
 
-def _with_deadline(fn, *args, timeout: float | None = None):
-    """Run an upstream call with a hard wall-clock cap; None on timeout or error."""
-    future = _EXECUTOR.submit(fn, *args)
+def _error_code(response: httpx.Response) -> str:
+    """The provider's short error code (e.g. "invalid_request_error"), never its message,
+    which can quote the request text."""
+    try:
+        error = response.json().get("error")
+        code = error.get("code") or error.get("type") if isinstance(error, dict) else None
+    except (ValueError, AttributeError):
+        return "-"
+    return code if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,60}", code) else "-"
+
+
+def _with_deadline(fn, *args, timeout: float | None = None, executor: ThreadPoolExecutor | None = None):
+    """Run an upstream call with a hard wall-clock cap; None on timeout or error.
+
+    Failures are logged with the HTTP status, reason and error code only: no keys, no text."""
+    limit = timeout or limits.UPSTREAM_TIMEOUT_SECONDS
+    future = (executor or _EXECUTOR).submit(fn, *args)
     name = getattr(fn, "__name__", "call")
     try:
-        return future.result(timeout=timeout or limits.UPSTREAM_TIMEOUT_SECONDS)
+        return future.result(timeout=limit)
     except FutureTimeout:
         metrics_module.incr("upstream_timeouts")
-        log.warning("upstream call timed out (%s)", name)
+        log.warning("upstream call timed out (%s) after %.1f s", name, limit)
     except httpx.HTTPStatusError as error:
         metrics_module.incr("upstream_errors")
-        log.warning("upstream call failed (%s): HTTP %s", name, error.response.status_code)
+        response = error.response
+        log.warning("upstream call failed (%s): HTTP %s %s, code %s", name, response.status_code,
+                    response.reason_phrase, _error_code(response))
     except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
         metrics_module.incr("upstream_errors")
         log.warning("upstream call failed (%s): %s", name, type(error).__name__)
@@ -981,19 +1003,25 @@ def _with_deadline(fn, *args, timeout: float | None = None):
 
 
 def _client(timeout: float | None = None) -> httpx.Client:
-    return httpx.Client(timeout=timeout or limits.UPSTREAM_TIMEOUT_SECONDS)
+    """One shared client, so calls reuse an open HTTPS connection instead of a new TLS handshake
+    each time. httpx clients are thread-safe; each request passes its own timeout."""
+    global _HTTP
+    if _HTTP is None:
+        _HTTP = httpx.Client(timeout=limits.UPSTREAM_TIMEOUT_SECONDS,
+                             limits=httpx.Limits(max_keepalive_connections=8, keepalive_expiry=60))
+    return _HTTP
 
 
 def _sarvam_stt(audio: bytes, filename: str, content_type: str, language: str) -> tuple[str, float] | None:
-    with _client() as client:
-        response = client.post(
-            f"{_SARVAM_BASE}/speech-to-text",
-            headers={"api-subscription-key": config.SARVAM_API_KEY},
-            data={"model": config.SARVAM_STT_MODEL, "language_code": language},
-            files={"file": (filename, audio, content_type.split(";")[0].strip())},
-        )
-        response.raise_for_status()
-        transcript = response.json().get("transcript")
+    response = _client().post(
+        f"{_SARVAM_BASE}/speech-to-text",
+        headers={"api-subscription-key": config.SARVAM_API_KEY},
+        data={"model": config.SARVAM_STT_MODEL, "language_code": language},
+        files={"file": (filename, audio, content_type.split(";")[0].strip())},
+        timeout=limits.UPSTREAM_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    transcript = response.json().get("transcript")
     if not isinstance(transcript, str) or not transcript.strip():
         return None
     return transcript.strip()[:500], 0.9  # Sarvam STT returns no per-utterance confidence
@@ -1015,10 +1043,9 @@ def _chat_object(system_prompt: str, user_content: str, max_tokens: int) -> dict
         # sarvam-105b reasons by default and reasoning tokens count against max_tokens;
         # a phrasing task needs none, and leaving it on can return empty content.
         payload["reasoning_effort"] = None
-    with _client() as client:
-        response = client.post(url, headers=headers, json=payload)
-        response.raise_for_status()
-        content = response.json()["choices"][0]["message"].get("content") or ""
+    response = _client().post(url, headers=headers, json=payload, timeout=limits.UPSTREAM_TIMEOUT_SECONDS)
+    response.raise_for_status()
+    content = response.json()["choices"][0]["message"].get("content") or ""
     content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
     content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content)
     value = json.loads(content) if content else None
@@ -1032,15 +1059,17 @@ def _chat_json(system_prompt: str, user_content: str, key: str, max_tokens: int)
 
 
 def _sarvam_tts(text: str, language: str, speaker: str) -> str | None:
-    with _client(limits.TTS_TIMEOUT_SECONDS) as client:
-        response = client.post(
-            f"{_SARVAM_BASE}/text-to-speech",
-            headers={"api-subscription-key": config.SARVAM_API_KEY},
-            json={"text": text[:2500], "language_code": language, "model": config.SARVAM_TTS_MODEL,
-                  "speaker": speaker},
-        )
-        response.raise_for_status()
-        audios = response.json().get("audios")
+    # Body checked against docs.sarvam.ai 2026-11-29: `text` + `language_code` (not the older
+    # `inputs` / `target_language_code`); "priya" and "shubh" are bulbul:v3 speakers.
+    response = _client().post(
+        f"{_SARVAM_BASE}/text-to-speech",
+        headers={"api-subscription-key": config.SARVAM_API_KEY},
+        json={"text": text[:2500], "language_code": language, "model": config.SARVAM_TTS_MODEL,
+              "speaker": speaker},
+        timeout=limits.TTS_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    audios = response.json().get("audios")
     return audios[0] if isinstance(audios, list) and audios and isinstance(audios[0], str) else None
 
 
@@ -1064,4 +1093,4 @@ def synthesize(text: str, language: str, voice_gender: str = "female") -> str | 
         return None
     metrics_module.incr("upstream_tts_calls")
     return _with_deadline(_sarvam_tts, text, language, TTS_SPEAKERS[voice_gender],
-                          timeout=limits.TTS_TIMEOUT_SECONDS)
+                          timeout=limits.TTS_TIMEOUT_SECONDS, executor=_TTS_EXECUTOR)

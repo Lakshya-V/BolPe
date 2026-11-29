@@ -2,9 +2,12 @@
 
 Order of authority:
 
-1. App commands that the parser recognises (navigation, screen language, voice, add customer,
-   export, PIN, yes / no, undo) are final. The LLM is not even asked.
-2. Everything else goes to the LLM first.
+1. Fast path, the LLM is not even asked: app commands that the parser recognises (navigation,
+   screen language, voice, add customer, export, PIN, yes / no, undo), and any complete money
+   entry (udhaar, payment, cash sale) or stock change it reads. The LLM could only agree with
+   those, so asking would just add seconds and spend a call.
+2. Everything else (business questions, reminders, offers, unclear or incomplete speech) goes
+   to the LLM.
 3. The LLM may choose the intent and reword the speech, but it can never supply money:
    amounts and quantities are computed by the parser, numbers must have been spoken, and a
    name heard by the parser is never narrowed or replaced by the LLM.
@@ -36,9 +39,15 @@ _FAMILIES = {
 _TABS = {"home", "customers", "analytics", "settings"}
 
 
+def complete_reading(parsed: ParseResult) -> bool:
+    """A money entry with its lines, or a stock change: final without the LLM."""
+    return (parsed.intent in LEDGER_INTENTS and bool(parsed.lines)) or parsed.intent in _STOCK_WRITES
+
+
 def interpret(text: str, customers: list[dict], items: list[dict], confidence: float) -> tuple[ParseResult, str]:
     parsed = voice_pipeline.parse_utterance(text, customers, items, confidence)
     if (not text.strip() or parsed.confidence < limits.RETRY_CONFIDENCE or parsed.intent in PRIORITY_INTENTS
+            or complete_reading(parsed)
             or "pin" in voice_pipeline.romanize(text)  # PIN talk is never sent to the LLM
             or not voice_pipeline.llm_available()):
         return parsed, DETERMINISTIC
@@ -63,11 +72,8 @@ def _apply(route: dict, parsed: ParseResult, text: str, customers: list[dict],
            items: list[dict]) -> ParseResult | None:
     """The result to use if the LLM's route is acceptable; None keeps the parser's result."""
     intent = _text_field(route, "intent")
-    # A complete money or stock reading of the original speech is never replaced.
-    if (parsed.intent in LEDGER_INTENTS and parsed.lines) or parsed.intent in _STOCK_WRITES:
-        agrees = (parsed.intent in _FAMILIES.get(intent, set())
-                  or (intent == "stock_update" and parsed.intent in _STOCK_WRITES))
-        return parsed if agrees else None
+    if complete_reading(parsed):  # `interpret` never asks then; kept as a guard for direct callers
+        return parsed
 
     def command_result(command: dict) -> ParseResult:
         return ParseResult(command[0], parsed.confidence, command=command[1])

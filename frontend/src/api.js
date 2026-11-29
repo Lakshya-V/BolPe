@@ -30,6 +30,40 @@ export async function api(path, { method = "GET", body, pin, form, raw = false }
   return isJson ? response.json() : null;
 }
 
+/**
+ * POST a FormData body like `api`, but report when the upload itself has finished
+ * (fetch can't), so the screen can switch from "Sending audio…" to "Thinking…".
+ */
+export function uploadForm(path, form, { onUploaded, timeoutMs = 30000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", path);
+    xhr.timeout = timeoutMs;
+    let uploaded = false;
+    const markUploaded = () => {
+      if (!uploaded) {
+        uploaded = true;
+        onUploaded?.();
+      }
+    };
+    xhr.upload.onload = markUploaded;
+    xhr.onload = () => {
+      markUploaded();
+      let data = null;
+      try {
+        data = JSON.parse(xhr.responseText);
+      } catch {
+        /* not JSON */
+      }
+      if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+      else reject(new ApiError(xhr.status, data?.detail ?? (xhr.statusText || "Audio bhejne mein dikkat aayi")));
+    };
+    xhr.onerror = () => reject(new ApiError(0, "Audio server tak nahi pahunchi — internet check karke dobara boliye"));
+    xhr.ontimeout = () => reject(new ApiError(0, "Server ne jawab nahi diya — dobara boliye ya likhiye"));
+    xhr.send(form);
+  });
+}
+
 export function errorText(error) {
   const detail = error?.detail ?? error?.message;
   if (!detail) return "Kuch gadbad ho gayi";

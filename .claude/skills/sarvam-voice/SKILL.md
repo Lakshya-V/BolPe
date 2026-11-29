@@ -9,9 +9,15 @@ description: Voice pipeline conventions. Read before editing STT, TTS, LLM extra
 
 - Read `SARVAM_STT_MODEL`, `SARVAM_TTS_MODEL`, `LLM_PROVIDER`, and `LLM_MODEL` from env vars. Do not hardcode model IDs.
 - Enforce a 15-second maximum recording duration on both frontend and backend.
-- Timeouts per upstream call (`app/limits.py`): 7 s for speech-to-text and LLM calls, 8 s for live text-to-speech; `voice.js` waits 9.5 s for audio. Fall back gracefully to the parser, a template, browser `SpeechSynthesis` or text input. Chained calls add up (up to 14 s before an answer, 21 s for Q&A).
+- Timeouts per upstream call (`app/limits.py`): 7 s for speech-to-text and LLM calls, 4 s for live Sarvam text-to-speech, after which `/api/voice/speak` falls back at once to `edge-tts` (6 s), then the browser; `voice.js` waits 11.5 s for audio. Keep `FETCH_LIMIT_MS` above Sarvam + neural limits. Fall back gracefully to the parser, a template, `edge-tts`, browser `SpeechSynthesis` or text input. Chained calls add up (fast-path entries up to 7 s before an answer, routed commands 14 s, Q&A 21 s).
+- Upstream calls share one `httpx` client from `_client()` (keep-alive; pass `timeout=` per request). Speech runs on `_TTS_EXECUTOR`, everything else on `_EXECUTOR`, so abandoned slow calls can't queue replies. Log failures with status, reason phrase and the provider's error code only, never the error message (it can quote the text).
+- Sarvam TTS body is `text`, `language_code`, `model`, `speaker` (checked 2026-11-29); `inputs` / `target_language_code` are the old shape and must not come back.
+- Live mic (`recordAudio` in `voice.js`): call `unlockAudio()` synchronously in the tap; Web Audio failures must never stop `MediaRecorder` (no silence detection then: `autoStop: false`, tap to send). Map mic errors to readable messages, reject empty recordings, name iOS `audio/mp4` uploads `.m4a`. Home shows Listening → Sending audio (XHR upload, `uploadForm`) → Thinking and keeps errors under the mic.
 - All app speech goes through `speakText()` in `frontend/src/voice.js` (`/api/voice/speak` first). No component calls `speechSynthesis` directly.
-- Live recording stops after about 2.2 s of silence following speech; keep tap-to-stop and the 15-second cap.
+- Live recording stops after about 1.2 s of silence following at least 400 ms of continuous speech; keep tap-to-stop and the 15-second cap. A pause over 1.2 s mid-sentence ends the recording.
+- `recordAudio` asks for mono 16 kHz with echo cancellation and noise suppression (ideal constraints) and `audioBitsPerSecond: 24000`; on any rejection other than permission it retries with `{audio: true}` / default `MediaRecorder`.
+- All reply audio goes through `app/reply_audio.get()` (Sarvam, then `edge-tts`): LRU cache of 128 successful clips keyed by (mode, language, gender, text), shared in-flight synthesis, cleared by Fresh Shop Reset and customer deletion. Never log or persist it.
+- `/process` and `/process-audio` take opt-in `speak` (JSON bool / form field): the response then has `audio_base64` / `audio_mime` for the sentence the app will say (`speech_text or prompt`; none for `new_customer`, `add_customer`, undo). It waits at most `INLINE_TTS_WAIT_SECONDS` (2.5 s), else nulls and the app's `/speak` joins the running synthesis. The app passes it to `primeReplyAudio()` so `speakText()` skips `/speak`. Without `speak` the responses are unchanged.
 - Live TTS speakers: `female` -> `priya`, `male` -> `shubh`, with the reply `language_code`.
 
 ## MOCK_MODE
@@ -28,18 +34,18 @@ When `MOCK_MODE=true` or keys are blank, run deterministic rule/mock extraction 
 
 `app/intent_router.py`; chat goes to Sarvam `POST /v2/chat/completions` (or OpenAI) in JSON mode.
 
-- The parser's app commands are final and never sent to the LLM: `navigate`, `change_ui_language`, `set_voice`, `add_customer`, `export_csv`, `pin_change_blocked`, `confirm`, `cancel`, `undo`. Also keep text mentioning the PIN, and low-confidence speech, away from the LLM.
+- Fast path, never sent to the LLM: the parser's app commands (`navigate`, `change_ui_language`, `set_voice`, `add_customer`, `export_csv`, `pin_change_blocked`, `confirm`, `cancel`, `undo`) and every complete reading (`intent_router.complete_reading`: a money intent with lines, or `stock_add` / `stock_set` / `stock_untrack`). Also keep text mentioning the PIN, and low-confidence speech, away from the LLM. Routing uses `max_tokens` 180 with reasoning off.
 - Everything else: the LLM routes (`navigate`, `change_ui_language`, `change_voice`, `record_udhaar`, `record_cash`, `record_payment`, `stock_update`, `stock_query`, `send_reminder`, `broadcast_offer`, `business_qa`, `add_customer`, `unknown`).
 - Treat its reply as untrusted. Never replace a complete money or stock reading from the parser. Never accept unspoken numbers, or narrow same-name customers. Stock changes come only from the parser. Never let it undo, confirm, export or touch the PIN.
 - Every response has `source`: the model name or `deterministic`.
 
 ## Live-mode privacy
 
-Main-mic audio (anything said, a PIN included) goes to Sarvam STT. Most command text, with names and amounts, goes to the LLM provider. Spoken reply text goes to Sarvam TTS (Microsoft `edge-tts` after the daily cap). Pop-up replies, including new-customer names and mobiles, use browser recognition, which may be an online vendor service. Keep `README.md` and `IMPLEMENTATION.md` accurate when this changes. Never log any of it.
+Main-mic audio (anything said, a PIN included) goes to Sarvam STT. Command text outside the fast path, with names and amounts, goes to the LLM provider. Spoken reply text goes to Sarvam TTS (Microsoft `edge-tts` when Sarvam fails or times out, and after the daily cap, unless `NEURAL_TTS_ENABLED=false`). Pop-up replies, including new-customer names and mobiles, use browser recognition, which may be an online vendor service. Keep `README.md` and `IMPLEMENTATION.md` accurate when this changes. Never log any of it.
 
 ## Demo-mode speech output
 
-When live voice is off, `/api/voice/speak` uses `edge-tts` (`app/neural_tts.py`): `en-IN` Neerja / Prabhat, `hi-IN` Swara / Madhur, `ta-IN` Pallavi / Valluvar (female / male). Return base64 MP3 within a hard 3 s, else `{"fallback": "browser"}`; cool down 30 s only after two failures in a row. It sends the spoken text to Microsoft, so keep that disclosed, never log the text, and keep tests offline. The app must boot and work without internet.
+When live voice is off, or live Sarvam speech fails or times out, `/api/voice/speak` uses `edge-tts` (`app/neural_tts.py`): `en-IN` Neerja / Prabhat, `hi-IN` Swara / Madhur, `ta-IN` Pallavi / Valluvar (female / male). Return base64 MP3 within a hard 6 s, else `{"fallback": "browser"}`; cool down 3 s only after two failures in a row. It sends the spoken text to Microsoft, so keep that disclosed, never log the text, and keep tests offline. The app must boot and work without internet.
 
 ## Intents
 

@@ -1,15 +1,37 @@
 import { api } from "./api.js";
 
 export const MAX_SECONDS = 15;
-const SILENCE_MS = 2200; // quiet for this long after speech means the shopkeeper has finished
+const SILENCE_MS = 1200; // quiet for this long after speech means the shopkeeper has finished
+const MIN_SPEECH_MS = 400; // this much continuous sound before it counts as speech (not a click or tap)
+const SAMPLE_MS = 100; // watchSilence() measures loudness this often
+
+// Small mono uploads: speech needs little bandwidth, and smaller files reach Sarvam sooner.
+// Plain values are "ideal" constraints, so a browser that can't honour one still gives a mic.
+const MIC_CONSTRAINTS = { channelCount: 1, sampleRate: 16000, echoCancellation: true, noiseSuppression: true };
+const AUDIO_BITS_PER_SECOND = 24000;
 
 let audioContext;
+
+/**
+ * Create and resume the shared AudioContext. Call it synchronously inside the user's tap:
+ * mobile browsers (iOS Safari especially) only let audio start from a gesture, and a context
+ * resumed later, after the mic permission prompt, can stay suspended. Never throws.
+ */
+export function unlockAudio() {
+  try {
+    audioContext ??= new (window.AudioContext || window.webkitAudioContext)();
+    if (audioContext.state !== "running") return Promise.resolve(audioContext.resume()).catch(() => {});
+  } catch {
+    /* no Web Audio: chimes and auto-stop are skipped, recording still works */
+  }
+  return Promise.resolve();
+}
 
 /** Short Web Audio chimes: rising on start, falling on end. */
 export function chime(kind) {
   try {
-    audioContext ??= new (window.AudioContext || window.webkitAudioContext)();
-    if (audioContext.state === "suspended") audioContext.resume();
+    unlockAudio();
+    if (!audioContext) return;
     const notes = kind === "start" ? [660, 990] : [880, 520];
     notes.forEach((frequency, index) => {
       const oscillator = audioContext.createOscillator();
@@ -35,6 +57,39 @@ export function recognitionSupported() {
 
 export function recordingSupported() {
   return Boolean(navigator.mediaDevices?.getUserMedia && window.MediaRecorder);
+}
+
+/** Why the mic can't be used here, or null. Phones opening http://<LAN IP> get no mic at all. */
+export function micBlockedReason() {
+  if (typeof window !== "undefined" && window.isSecureContext === false) {
+    return "Mic ke liye app HTTPS (ya localhost) par kholiye — is address par browser mic band rakhta hai";
+  }
+  return null;
+}
+
+/** A clear, spoken-language message for a getUserMedia / MediaRecorder failure. */
+function micErrorMessage(error) {
+  switch (error?.name) {
+    case "NotAllowedError":
+    case "SecurityError":
+      return "Mic ki permission nahi mili — browser settings mein mic allow kijiye";
+    case "NotFoundError":
+    case "OverconstrainedError":
+      return "Koi mic nahi mila";
+    case "NotReadableError":
+    case "AbortError":
+      return "Mic kisi aur app mein chal raha hai — use band karke dobara dabaiye";
+    default:
+      return "Mic shuru nahi ho paya, dobara dabaiye ya neeche likhiye";
+  }
+}
+
+/** File name the server and Sarvam can recognise: iOS Safari records MP4/AAC, not WebM. */
+function audioFileName(mimeType) {
+  if (/mp4|aac|m4a/i.test(mimeType)) return "voice.m4a";
+  if (/ogg/i.test(mimeType)) return "voice.ogg";
+  if (/wav/i.test(mimeType)) return "voice.wav";
+  return "voice.webm";
 }
 
 /** Browser speech-to-text (demo mode). Resolves {transcript, confidence} or null. */
@@ -72,28 +127,36 @@ export function listenOnce({ lang = "hi-IN", maxMs = MAX_SECONDS * 1000 } = {}) 
  * It never fires before speech is heard, and the quiet level adapts to the shop's background noise.
  * If the noise never drops, the 15-second limit or a second tap still ends the recording.
  */
-export function createSilenceDetector({ silenceMs = SILENCE_MS, ignoreMs = 500 } = {}) {
+export function createSilenceDetector({
+  silenceMs = SILENCE_MS, ignoreMs = 500, minSpeechMs = MIN_SPEECH_MS, sampleMs = SAMPLE_MS,
+} = {}) {
   let floor = Infinity;
   let loudFrames = 0;
   let started = false;
   let lastVoice = 0;
+  const speechFrames = Math.ceil(minSpeechMs / sampleMs);
   return (rms, elapsedMs) => {
     if (elapsedMs < ignoreMs) return false; // the start chime must not count as speech
     floor = Math.min(rms, floor * 1.01);
     const loud = rms > Math.min(0.06, Math.max(0.015, floor * 3));
     loudFrames = loud ? loudFrames + 1 : 0;
-    if (loudFrames >= 3) started = true; // a tap or a click is not speech
+    if (loudFrames >= speechFrames) started = true; // a tap, click or cough is not speech
     if (loud && started) lastVoice = elapsedMs;
     return started && elapsedMs - lastVoice >= silenceMs;
   };
 }
 
-/** Calls `onSilence` once the speaker stops. Returns a cleanup. No Web Audio: tap to stop. */
+/**
+ * Calls `onSilence` once the speaker stops. Returns a cleanup, or null if Web Audio can't
+ * listen here (then the recording simply runs until a tap or the time limit).
+ * Any Web Audio failure is contained: it must never stop MediaRecorder from recording.
+ */
 function watchSilence(stream, onSilence) {
+  let source;
   try {
-    audioContext ??= new (window.AudioContext || window.webkitAudioContext)();
-    if (audioContext.state === "suspended") audioContext.resume();
-    const source = audioContext.createMediaStreamSource(stream);
+    unlockAudio();
+    if (!audioContext) return null;
+    source = audioContext.createMediaStreamSource(stream);
     const analyser = audioContext.createAnalyser();
     analyser.fftSize = 2048;
     source.connect(analyser); // not connected to the speakers
@@ -101,45 +164,110 @@ function watchSilence(stream, onSilence) {
     const detect = createSilenceDetector();
     const started = performance.now();
     const timer = setInterval(() => {
-      analyser.getFloatTimeDomainData(samples);
-      let sum = 0;
-      for (const value of samples) sum += value * value;
-      if (detect(Math.sqrt(sum / samples.length), performance.now() - started)) onSilence();
-    }, 100);
+      try {
+        // A suspended or iOS "interrupted" context reads pure silence: don't judge on it.
+        if (audioContext.state !== "running") {
+          unlockAudio();
+          return;
+        }
+        analyser.getFloatTimeDomainData(samples);
+        let sum = 0;
+        for (const value of samples) sum += value * value;
+        if (detect(Math.sqrt(sum / samples.length), performance.now() - started)) onSilence();
+      } catch {
+        clearInterval(timer); // fall back to tap-to-stop
+      }
+    }, SAMPLE_MS);
     return () => {
       clearInterval(timer);
-      source.disconnect();
+      try {
+        source.disconnect();
+      } catch {
+        /* already gone */
+      }
     };
   } catch {
-    return () => {};
+    try {
+      source?.disconnect();
+    } catch {
+      /* already gone */
+    }
+    return null;
   }
 }
 
-/** Raw mic capture (live Sarvam mode). Stops on silence, a tap or `maxMs`. Resolves {blob, durationMs}. */
+/**
+ * Raw mic capture (live Sarvam mode). Stops on silence, a tap or `maxMs`.
+ * Returns { promise, stop, autoStop }; `promise` resolves {blob, durationMs, filename} and
+ * rejects with a readable message if the mic fails or nothing was recorded.
+ * `autoStop` is false when silence detection is unavailable (tap again to send).
+ */
 export async function recordAudio({ maxMs = MAX_SECONDS * 1000 } = {}) {
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-  const recorder = new MediaRecorder(stream);
+  const blocked = micBlockedReason();
+  if (blocked) throw new Error(blocked);
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: MIC_CONSTRAINTS });
+  } catch (error) {
+    // Permission problems are final; anything else (an old browser rejecting the constraints) gets a plain retry.
+    if (["NotAllowedError", "SecurityError"].includes(error?.name)) throw new Error(micErrorMessage(error));
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (retryError) {
+      throw new Error(micErrorMessage(retryError));
+    }
+  }
+  let recorder;
+  try {
+    recorder = new MediaRecorder(stream, { audioBitsPerSecond: AUDIO_BITS_PER_SECOND });
+  } catch {
+    try {
+      recorder = new MediaRecorder(stream); // the browser rejected the bitrate option
+    } catch (error) {
+      stream.getTracks().forEach((track) => track.stop());
+      throw new Error(micErrorMessage(error));
+    }
+  }
   const chunks = [];
   const started = performance.now();
   let timer;
   let stopWatching = () => {};
-  const stop = () => recorder.state !== "inactive" && recorder.stop();
-  const promise = new Promise((resolve) => {
-    recorder.ondataavailable = (event) => event.data.size && chunks.push(event.data);
+  let failed = null;
+  const stop = () => {
+    try {
+      if (recorder.state !== "inactive") recorder.stop();
+    } catch {
+      /* already stopped */
+    }
+  };
+  const promise = new Promise((resolve, reject) => {
+    recorder.ondataavailable = (event) => event.data?.size && chunks.push(event.data);
+    recorder.onerror = (event) => {
+      failed = micErrorMessage(event.error);
+      stop();
+    };
     recorder.onstop = () => {
       clearTimeout(timer);
       stopWatching();
       stream.getTracks().forEach((track) => track.stop());
-      resolve({
-        blob: new Blob(chunks, { type: recorder.mimeType || "audio/webm" }),
+      const type = recorder.mimeType || chunks[0]?.type || "audio/webm";
+      const blob = new Blob(chunks, { type });
+      if (failed) return reject(new Error(failed));
+      if (!blob.size) return reject(new Error("Awaaz record nahi hui — mic dobara dabakar boliye"));
+      return resolve({
+        blob,
+        filename: audioFileName(type),
         durationMs: Math.min(Math.round(performance.now() - started), maxMs),
       });
     };
   });
+  // If the track dies (another app takes the mic, the phone locks), still finish and send.
+  stream.getTracks().forEach((track) => track.addEventListener?.("ended", stop));
   recorder.start();
   timer = setTimeout(stop, maxMs);
-  stopWatching = watchSilence(stream, stop);
-  return { promise, stop };
+  const cleanup = watchSilence(stream, stop);
+  if (cleanup) stopWatching = cleanup;
+  return { promise, stop, autoStop: Boolean(cleanup) };
 }
 
 /** Recognition needs one concrete language; "auto" listens in Hindi, which also catches Hinglish. */
@@ -193,7 +321,21 @@ if (typeof window !== "undefined") window.speechSynthesis?.getVoices(); // warm-
 
 let sequence = 0; // only the newest utterance may be cancelled by its owner
 let player = null; // one shared <audio> element, so two clips can never play at once
-const FETCH_LIMIT_MS = 9500; // longer than the server's limits: 8 s (Sarvam) and 3 s (neural)
+const FETCH_LIMIT_MS = 11500; // longer than the server's worst case: 4 s Sarvam, then 6 s neural fallback
+
+// Reply audio that arrived inline with a /process response, keyed by the exact sentence and voice.
+// speakText() plays it instead of asking /speak again. Only the last few are kept.
+const primed = new Map();
+const primeKey = (text, lang, gender) => `${lang}|${gender}|${text.slice(0, 500).trim()}`;
+
+/** Remember the audio a /process response carried for the sentence the app is about to say. */
+export function primeReplyAudio(result) {
+  const text = result?.speech_text || result?.prompt;
+  if (!text || !result.audio_base64 || !result.audio_mime) return;
+  primed.set(primeKey(text, result.reply_language || "hi-IN", result.voice_gender || "female"),
+    { audio_base64: result.audio_base64, content_type: result.audio_mime });
+  while (primed.size > 4) primed.delete(primed.keys().next().value);
+}
 
 // "Is the app talking right now?" for the on-screen wave. True only while audio is audible.
 let speaking = false;
@@ -269,7 +411,10 @@ export function speakText(text, { lang = "hi-IN", gender = "female" } = {}) {
   (async () => {
     if (!text) return settle(true);
     try {
-      const result = await fetchSpeech({ text: text.slice(0, 500), language: lang, voice_gender: gender });
+      const key = primeKey(text, lang, gender);
+      const inline = primed.get(key);
+      primed.delete(key);
+      const result = inline ?? await fetchSpeech({ text: text.slice(0, 500), language: lang, voice_gender: gender });
       if (stale()) return settle(false);
       if (result.audio_base64) {
         stopPlayback();

@@ -138,7 +138,9 @@ With `MOCK_MODE=true` (or no Sarvam key), spoken replies use Indian neural voice
 >
 > **To turn it off,** set `NEURAL_TTS_ENABLED=false` in `.env` and restart (`docker compose up -d`, or restart `uvicorn`). BolPe then sends nothing to Microsoft's `edge-tts` service and speaks with the browser's voice. This does not make the app fully offline: some browsers' own voices and speech recognition use their vendor's online services, and fonts load from Google Fonts.
 
-Audio usually starts after about 1–2 seconds. If it takes more than 3 seconds, or there is no internet, that sentence uses the browser's voice. After two failures in a row the browser voice is used for 30 seconds without waiting.
+Audio usually starts after about 1–2 seconds. If it takes more than 6 seconds, or there is no internet, that sentence uses the browser's voice. After two failures in a row the browser voice is used for 3 seconds without waiting; offline, most prompts therefore still wait up to 6 seconds before the browser voice speaks. In live mode these voices also stand in whenever Sarvam speech fails or takes over 4 seconds.
+
+Repeated sentences ("Likh diya", "Haan ya nahi boliye") are kept in a small in-memory cache (128 clips, cleared on restart, Fresh Shop Reset and customer deletion), so they play without contacting any speech service. For typed and spoken commands the server sends the reply's audio together with the answer, so the app doesn't need a second request before speaking.
 
 ## 3. Test the mic on a phone
 
@@ -179,13 +181,13 @@ npm --prefix frontend run build   # writes backend/static/
 uvicorn app.main:app --reload --app-dir backend --port 8000
 ```
 
-Run the tests (**423 tests**; they use a temporary database and block external network calls; build the UI first so the static-file tests are not skipped):
+Run the tests (**447 tests**; they use a temporary database and block external network calls; build the UI first so the static-file tests are not skipped):
 
 ```bash
 pytest -q
 ```
 
-During development, **61 headless browser checks** also passed, with speech, the microphone and audio simulated and live mode faked. That harness is not part of this repository, so `pytest` does not run them.
+During development, **67 headless browser checks** also passed, with speech, the microphone and audio simulated and live mode faked. That harness is not part of this repository, so `pytest` does not run them.
 
 For live UI reload, keep the backend running and start Vite in a second terminal (it proxies `/api` to port 8000):
 
@@ -216,29 +218,31 @@ Everything is optional. To change a setting, copy `.env.example` to `.env`. Neve
 
 Set `MOCK_MODE=false` and `SARVAM_API_KEY`, then restart. **Live mode has only been tested against a mock server, not the real Sarvam or OpenAI services.**
 
-- **Understanding commands:** `sarvam-105b`, through `POST /v2/chat/completions`, chooses what most commands mean ([`intent_router.py`](backend/app/intent_router.py)). Navigation, screen language, voice settings, add customer, CSV export, PIN, yes / no and undo are recognised by the built-in parser first and never sent to the model.
-- **Money stays in Python:** a complete money or stock command the parser can read keeps its numbers. A model rewrite is refused if it adds a number that wasn't said, or picks between customers with the same name. The model cannot change stock, undo or confirm. Every entry still needs your confirmation.
+- **Fast path, no model call:** the built-in parser acts at once on everything it reads completely: udhaar, payment and cash-sale entries with their amounts or quantities, stock changes, and app commands (navigation, screen language, voice settings, add customer, CSV export, PIN, yes / no and undo). The model could only agree with these, so skipping it saves seconds and API calls.
+- **Understanding the rest:** `sarvam-105b`, through `POST /v2/chat/completions` (reasoning off, `max_tokens` 180), chooses what other speech means: business questions, reminders, offers, and anything unclear or incomplete ([`intent_router.py`](backend/app/intent_router.py)).
+- **Money stays in Python:** a model rewrite is refused if it adds a number that wasn't said, or picks between customers with the same name. The model cannot change stock, undo or confirm. Every entry still needs your confirmation.
 - **Checking it:** each voice response has a `source` field: the model name (`sarvam-105b`) or `deterministic`.
-- **Timeouts:** 7 seconds each for speech-to-text and each model call, and 8 seconds for speech. One command can wait up to 14 seconds for its answer (21 for a business question), plus up to 8 for the voice. On failure BolPe uses the built-in parser or template, the browser voice, or asks you to type.
-- **Recording** stops by itself after about 2.2 seconds of silence, or at 15 seconds, or when you tap. In a noisy shop it may not detect the silence.
+- **Timeouts:** 7 seconds each for speech-to-text and each model call. Sarvam speech gets 4 seconds; if it times out or fails, the `edge-tts` voice answers instead (6 seconds), then the browser voice, so replies are not silent. A money entry waits at most 7 seconds for its answer (14 for other commands, 21 for a business question). The reply's audio rides along with the answer if it is ready within 2.5 more seconds; otherwise the answer appears and the voice follows, up to 10 seconds in the worst case. On failure BolPe uses the built-in parser or template, or asks you to type. Failures are logged with the HTTP status, reason and the provider's error code, never keys or text.
+- **Recording** stops by itself after about 1.2 seconds of silence (once at least 0.4 seconds of speech is heard), or at 15 seconds, or when you tap. A longer pause in the middle of a sentence also ends it, so speak the command in one go. In a noisy shop it may not detect the silence. Audio is recorded as small mono clips (about 24 kbit/s) so uploads are quick. If the browser can't measure loudness, the hint says to tap again to send. The screen shows *Listening… → Sending audio… → Thinking…*, and microphone, upload or speech-to-text errors stay visible under the mic.
+- **Phones need HTTPS** (or `localhost`) for the microphone. Opened as `http://<computer's IP>:8000`, browsers turn the mic off and BolPe says so.
 
-> A possible issue to check with a real key: Sarvam documents how to turn model reasoning off for `sarvam-105b` on `/v1` only. If `/v2` ignores the setting, replies may be slow or empty, and commands will show `source: deterministic`.
+> A possible issue to check with a real key: Sarvam documents how to turn model reasoning off for `sarvam-105b` on `/v1` only. If `/v2` ignores the setting, replies may be empty within the 180-token limit, and those commands will show `source: deterministic`.
 
 ### Privacy in live mode
 
 | What | Sent to | When |
 | --- | --- | --- |
 | Main mic **audio**, with everything said in it | Sarvam speech-to-text | Every recording. This includes PINs or phone numbers if you say them |
-| **Command text**, typed or transcribed, with any names, amounts or numbers in it | The LLM provider (Sarvam, or OpenAI) | Most commands. Not sent: the app commands listed above, text in which the parser hears the word "PIN", and empty or low-confidence speech |
+| **Command text**, typed or transcribed, with any names, amounts or numbers in it | The LLM provider (Sarvam, or OpenAI) | Commands the parser can't fully read: business questions, reminders, offers, unclear speech. Not sent: the fast-path commands above, text in which the parser hears the word "PIN", and empty or low-confidence speech |
 | Business figures, which can include an overdue customer's name | The LLM provider | Business questions |
-| **Text of spoken replies**: names, amounts, balances | Sarvam text-to-speech (Microsoft after the daily limit) | Whenever BolPe speaks |
+| **Text of spoken replies**: names, amounts, balances | Sarvam text-to-speech; **Microsoft** (`edge-tts`) when Sarvam speech fails or takes over 4 seconds, and after the daily limit. `NEURAL_TTS_ENABLED=false` prevents the Microsoft fallback | Whenever BolPe speaks |
 | **Spoken answers in pop-ups**, including a new customer's name and mobile | The browser's speech recognition, which may use its vendor's online service | In both live and demo mode |
 
 Typing instead of speaking avoids sending audio, but the typed command can still go to the LLM. `MOCK_MODE=true` stops all Sarvam and OpenAI calls (the demo voices and browser services above still apply). To keep Sarvam voice but use no language model, set `LLM_PROVIDER=openai` and leave `OPENAI_API_KEY` blank. Tell your customers, and get any consent you need, before using real data.
 
 ### Live API daily limit
 
-`LIVE_API_DAILY_LIMIT` guards against unexpected cost. It counts **each request**, not each spoken command: a spoken command typically uses three (speech-to-text, routing and speech), and a business question four. Extra prompts and retries use more, so 150 is about 50 spoken commands or fewer. Requests that fail or time out also count. The count is saved in the database, so restarting does not reset it, and neither does Fresh Shop Reset. It starts again at midnight IST. (Deleting the database, for example with `docker compose down -v`, also deletes the count.)
+`LIVE_API_DAILY_LIMIT` guards against unexpected cost. It counts **each request**, not each spoken command: a money entry or app command typically uses two (speech-to-text and speech), other commands three (plus routing), and a business question four. Extra prompts and retries use more, so 150 is roughly 50–75 spoken commands. Requests that fail or time out also count. The count is saved in the database, so restarting does not reset it, and neither does Fresh Shop Reset. It starts again at midnight IST. (Deleting the database, for example with `docker compose down -v`, also deletes the count.)
 
 When the limit is reached, the app keeps working with built-in features:
 

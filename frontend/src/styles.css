@@ -172,6 +172,11 @@ input:focus, select:focus { border-color: var(--green); outline: none; box-shado
 .mic-btn.processing { opacity: 0.8; }
 .mic-label { font-weight: 700; font-size: 0.95rem; }
 .mic-hint { margin: 12px 0 0; font-size: 0.8rem; color: var(--muted); }
+.mic-hint.working { color: var(--ink); font-weight: 700; }
+.mic-error {
+  margin: 8px 0 0; max-width: 300px; padding: 6px 10px; border-radius: 8px; text-align: center;
+  font-size: 0.8rem; font-weight: 600; color: var(--crimson); background: var(--paper); border: 1px solid var(--crimson);
+}
 .timer-track { width: 160px; height: 5px; background: var(--border); border-radius: 3px; margin-top: 8px; overflow: hidden; }
 .timer-track span { display: block; height: 100%; background: var(--crimson); transform-origin: left; transition: transform 0.25s linear; }
 @keyframes mic-ring {

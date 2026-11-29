@@ -4,7 +4,7 @@ import io
 from fastapi import APIRouter, Depends
 from fastapi.responses import Response
 
-from app import database, ledger_service, metrics, voice_pipeline
+from app import database, ledger_service, metrics, reply_audio, voice_pipeline
 from app.auth import current_shop_id, hash_pin, require_shop_pin
 from app.limits import DEMO_BADGE
 from app.money import rupees_plain
@@ -35,7 +35,9 @@ def update_voice(body: VoiceSettings, shop_id: int = Depends(current_shop_id)) -
 def reset_demo(shop_id: int = Depends(require_shop_pin)) -> dict:
     """Irreversibly delete customers, ledger and rollups so a new shop can start empty."""
     with database.connect() as conn:
-        return ledger_service.reset_shop_data(conn, shop_id)
+        result = ledger_service.reset_shop_data(conn, shop_id)
+    reply_audio.clear()  # cached replies can contain the deleted customers' names and balances
+    return result
 
 
 @router.post("/api/settings/verify-pin")

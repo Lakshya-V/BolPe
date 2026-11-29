@@ -20,6 +20,7 @@ class ProcessRequest(StrictModel):
     text: str = Field(min_length=1, max_length=500)
     confidence: float = Field(default=1.0, ge=0, le=1)
     language: Language = "hi-IN"
+    speak: bool = False  # also return the reply's audio (audio_base64 / audio_mime), saving a /speak call
 
 
 class ResolveRequest(StrictModel):

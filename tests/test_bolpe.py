@@ -478,6 +478,7 @@ def test_spa_fallback_serves_index_for_app_routes(client):
 import json  # noqa: E402
 import logging  # noqa: E402
 import re  # noqa: E402
+import threading  # noqa: E402
 import time  # noqa: E402
 
 import httpx  # noqa: E402
@@ -683,7 +684,7 @@ def test_live_stt_rejects_audio_over_15_seconds_before_upload(client, live):
     assert response.status_code == 413
 
 
-def test_live_tts_payload_success_and_fallback(client, live, caplog):
+def test_live_tts_payload_success_and_fallback(client, live, neural, caplog):
     caplog.set_level(logging.DEBUG)
     text = "Ramesh Gupta ka ₹1,315 baaki hai."
     live["handler"] = lambda request: httpx.Response(200, json={"request_id": "r2", "audios": ["UklGRg=="]})
@@ -696,8 +697,9 @@ def test_live_tts_payload_success_and_fallback(client, live, caplog):
     assert json.loads(request.content) == {"text": text, "language_code": "hi-IN", "model": "bulbul:v3", "speaker": "priya"}
 
     live["handler"] = lambda request: httpx.Response(503)
-    assert client.post("/api/voice/speak", json={"text": text}).json()["fallback"] == "browser"
-    assert_no_leaks(caplog, FAKE_KEY, text)
+    other = "Karthik ka ₹240 baaki hai."  # a new sentence: the one above is cached now
+    assert client.post("/api/voice/speak", json={"text": other}).json()["content_type"] == "audio/mpeg"
+    assert_no_leaks(caplog, FAKE_KEY, text, other)
 
 
 def test_live_router_rescues_an_utterance_the_parser_cannot_read(client, live, caplog):
@@ -1803,10 +1805,59 @@ def test_blank_sarvam_key_uses_neural_voice_even_when_mock_is_off(client, neural
     assert len(neural) == 1
 
 
-def test_live_mode_never_calls_edge_tts_even_when_sarvam_fails(client, live, neural):
+NEURAL_REPLY = {"fallback": None, "audio_base64": base64.b64encode(FAKE_MP3).decode(), "content_type": "audio/mpeg"}
+
+
+@pytest.mark.parametrize("failure", ["http_503", "timeout", "network", "no_audio"])
+def test_live_sarvam_speech_failure_answers_with_the_neural_voice(client, live, neural, monkeypatch, caplog, failure):
+    from app import limits
+
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(limits, "TTS_TIMEOUT_SECONDS", 0.3)
+
+    def handler(request):
+        if failure == "http_503":
+            return httpx.Response(503, json={"error": {"code": "service_unavailable", "message": "Namaste busy"}})
+        if failure == "timeout":
+            time.sleep(1.0)
+        if failure == "network":
+            raise httpx.ConnectError("boom", request=request)
+        return httpx.Response(200, json={"audios": []})
+
+    live["handler"] = handler
+    started = time.perf_counter()
+    assert speak_request(client) == NEURAL_REPLY
+    assert time.perf_counter() - started < 1.0  # no waiting for the slow upstream
+    assert neural == [("Namaste", "hi-IN-SwaraNeural")]
+    if failure == "http_503":  # status, reason and code are logged, never the message
+        assert "HTTP 503 Service Unavailable, code service_unavailable" in caplog.text
+        assert "busy" not in caplog.text
+    assert_no_leaks(caplog, FAKE_KEY)
+
+
+def test_live_sarvam_failure_with_neural_disabled_uses_the_browser(client, live, neural, monkeypatch):
+    from app import config
+
+    monkeypatch.setattr(config, "NEURAL_TTS_ENABLED", False)
     live["handler"] = lambda request: httpx.Response(503)
     assert speak_request(client) == BROWSER_FALLBACK
     assert neural == []
+
+
+def test_slow_speech_to_text_cannot_hold_up_speech(client, live, neural, monkeypatch):
+    """Abandoned STT / LLM calls keep their threads; replies must not queue behind them."""
+    from app import voice_pipeline
+
+    assert voice_pipeline._TTS_EXECUTOR is not voice_pipeline._EXECUTOR
+    busy = threading.Event()
+    blockers = [voice_pipeline._EXECUTOR.submit(busy.wait, 5) for _ in range(voice_pipeline._EXECUTOR._max_workers)]
+    try:
+        live["handler"] = lambda request: httpx.Response(200, json={"audios": ["UklGRg=="]})
+        assert speak_request(client)["audio_base64"] == "UklGRg=="
+    finally:
+        busy.set()
+        for blocker in blockers:
+            blocker.result()
 
 
 @pytest.mark.parametrize("failure", ["offline", "library_error", "empty_audio"])
@@ -1832,7 +1883,7 @@ def test_neural_failure_falls_back_to_the_browser(client, monkeypatch, caplog, f
 def test_neural_timeout_is_capped(client, monkeypatch):
     from app import limits, neural_tts
 
-    assert limits.NEURAL_TTS_TIMEOUT_SECONDS == 3.0
+    assert limits.NEURAL_TTS_TIMEOUT_SECONDS == 6.0
     monkeypatch.setattr(limits, "NEURAL_TTS_TIMEOUT_SECONDS", 0.2)
 
     async def slow(_text, _voice):
@@ -1878,7 +1929,7 @@ def scripted_voice(monkeypatch, outcomes):
 
 def test_one_slow_or_failed_prompt_does_not_disable_the_next(client, monkeypatch):
     attempts = scripted_voice(monkeypatch, [False, True, False, True])
-    results = [speak_request(client)["fallback"] for _ in range(4)]
+    results = [speak_request(client, text=f"Prompt {n}")["fallback"] for n in range(4)]  # uncached
     assert results == ["browser", None, "browser", None]  # failures are not consecutive
     assert len(attempts) == 4
 
@@ -2194,18 +2245,18 @@ def test_cap_resets_at_midnight_ist_not_utc(client, live, neural, monkeypatch, d
     live["handler"] = sarvam_ok
     clock = {"now": datetime(2026, 3, 10, 18, 20, tzinfo=timezone.utc)}  # 23:50 IST on the 10th
     monkeypatch.setattr(timeutil, "now_utc", lambda: clock["now"])
-    assert speak_request(client)["content_type"] == "audio/wav"
-    assert speak_request(client)["content_type"] == "audio/mpeg"
+    assert speak_request(client, text="Pehla")["content_type"] == "audio/wav"
+    assert speak_request(client, text="Doosra")["content_type"] == "audio/mpeg"
     clock["now"] = datetime(2026, 3, 10, 18, 40, tzinfo=timezone.utc)  # 00:10 IST on the 11th
-    assert speak_request(client)["content_type"] == "audio/wav"
+    assert speak_request(client, text="Teesra")["content_type"] == "audio/wav"
     assert [row[0] for row in usage_rows(db)] == ["2026-03-10", "2026-03-11"]
 
 
 def test_failed_upstream_calls_count_toward_the_cap(client, live, neural, monkeypatch, db):
     set_limit(monkeypatch, 5)
     live["handler"] = lambda request: httpx.Response(503)
-    assert speak_request(client) == BROWSER_FALLBACK  # an ordinary failure still uses the browser
-    assert neural == []
+    assert speak_request(client)["content_type"] == "audio/mpeg"  # the neural voice answers instead
+    assert len(neural) == 1
     assert usage_rows(db)[0][1] == 1
 
 
@@ -2213,11 +2264,116 @@ def test_zero_means_unlimited(client, live, monkeypatch, db, caplog):
     caplog.set_level(logging.DEBUG)
     set_limit(monkeypatch, 0)
     live["handler"] = sarvam_ok
-    for _ in range(6):
-        assert speak_request(client)["content_type"] == "audio/wav"
+    for n in range(6):
+        assert speak_request(client, text=f"Jawab {n}")["content_type"] == "audio/wav"  # uncached sentences
     assert len(live["requests"]) == 6 and usage_rows(db)[0][1] == 6
     assert cap_warnings(caplog) == []
     assert "live_limit_reached" not in client.get("/api/health").json()
+
+
+# ---- reply audio: memory cache and inline audio on /process
+
+def test_a_repeated_live_prompt_comes_from_the_cache(client, live, monkeypatch, db):
+    set_limit(monkeypatch, 0)
+    live["handler"] = sarvam_ok
+    first = speak_request(client, text="Likh diya")
+    again = speak_request(client, text="Likh diya")
+    assert first == again and first["content_type"] == "audio/wav"
+    assert len(live["requests"]) == 1 and usage_rows(db)[0][1] == 1  # no upstream call, no cap request
+
+
+def test_demo_neural_audio_is_cached_per_language_and_gender(client, neural):
+    for _ in range(3):
+        speak_request(client, text="Haan ya nahi boliye", language="hi-IN", voice_gender="female")
+    speak_request(client, text="Haan ya nahi boliye", language="hi-IN", voice_gender="male")
+    speak_request(client, text="Haan ya nahi boliye", language="en-IN", voice_gender="female")
+    assert [voice for _text, voice in neural] == ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural", "en-IN-NeerjaNeural"]
+
+
+def test_failed_speech_is_not_cached(client, monkeypatch):
+    attempts = scripted_voice(monkeypatch, [False, True])
+    assert speak_request(client, text="Undo kar diya") == BROWSER_FALLBACK
+    assert speak_request(client, text="Undo kar diya")["content_type"] == "audio/mpeg"
+    assert len(attempts) == 2
+
+
+def test_the_cache_keeps_the_128_most_recent_clips(client, neural):
+    from app import reply_audio
+
+    assert reply_audio.MAX_ENTRIES == 128
+    for n in range(129):
+        speak_request(client, text=f"Clip {n}")
+    assert len(reply_audio._cache) == 128
+    speak_request(client, text="Clip 128")  # newest: cached
+    speak_request(client, text="Clip 0")  # oldest: evicted, so synthesized again
+    assert len(neural) == 130
+
+
+def test_reset_and_customer_deletion_empty_the_cache(client, neural):
+    speak_request(client, text="Ramesh Gupta ka ₹1,315 baaki hai.")
+    client.delete("/api/customers/1?confirm=true", headers=PIN)
+    speak_request(client, text="Ramesh Gupta ka ₹1,315 baaki hai.")
+    assert client.post("/api/settings/reset-demo", headers=PIN).status_code == 200
+    speak_request(client, text="Ramesh Gupta ka ₹1,315 baaki hai.")
+    assert len(neural) == 3
+
+
+def test_process_with_speak_returns_the_reply_audio_inline(client, neural):
+    response = client.post("/api/voice/process", json={"text": "Ramesh Gupta ka kitna baaki hai", "speak": True})
+    result = response.json()
+    assert result["audio_mime"] == "audio/mpeg" and result["audio_base64"] == base64.b64encode(FAKE_MP3).decode()
+    assert neural == [(result["speech_text"], "hi-IN-SwaraNeural")]
+    # The app's own /speak for the same sentence (e.g. a replay) is a cache hit.
+    speak_request(client, text=result["speech_text"], language=result["reply_language"])
+    assert len(neural) == 1
+
+
+def test_process_without_speak_is_unchanged(client, neural):
+    result = client.post("/api/voice/process", json={"text": "Ramesh Gupta ka kitna baaki hai"}).json()
+    assert "audio_base64" not in result and "audio_mime" not in result
+    assert neural == []
+
+
+@pytest.mark.parametrize("text", ["Naya customer jodo", "Suresh ko 2 kilo cheeni udhaar do"])
+def test_no_inline_audio_for_sentences_the_app_does_not_read(client, neural, text):
+    result = client.post("/api/voice/process", json={"text": text, "speak": True}).json()
+    assert (result["audio_base64"], result["audio_mime"]) == (None, None)
+    assert neural == []
+
+
+def test_slow_inline_audio_does_not_hold_up_the_reply(client, monkeypatch):
+    from app import limits, neural_tts
+
+    calls = []
+
+    async def slow(text, _voice):
+        calls.append(text)
+        await asyncio.sleep(0.8)
+        return FAKE_MP3
+
+    monkeypatch.setattr(neural_tts, "_fetch_mp3", slow)
+    monkeypatch.setattr(limits, "INLINE_TTS_WAIT_SECONDS", 0.2)
+    started = time.perf_counter()
+    result = client.post("/api/voice/process", json={"text": "Ramesh Gupta ka kitna baaki hai", "speak": True}).json()
+    assert time.perf_counter() - started < 0.7
+    assert result["audio_base64"] is None
+    # The app now asks /speak: it joins the synthesis already running instead of starting another.
+    assert speak_request(client, text=result["speech_text"])["content_type"] == "audio/mpeg"
+    assert len(calls) == 1
+
+
+def test_process_audio_with_speak_returns_sarvam_audio_inline(client, live):
+    def handler(request):
+        if request.url.path == "/speech-to-text":
+            return httpx.Response(200, json={"transcript": "Ramesh Gupta ka kitna baaki hai"})
+        return httpx.Response(200, json={"audios": ["UklGRg=="]})
+
+    live["handler"] = handler
+    result = client.post("/api/voice/process-audio", files={"file": ("v.wav", _wav(), "audio/wav")},
+                         data={"language": "hi-IN", "speak": "true"}).json()
+    assert (result["audio_base64"], result["audio_mime"]) == ("UklGRg==", "audio/wav")
+    paths = [r.url.path for r in live["requests"]]  # a balance question also gets routed in between
+    assert (paths[0], paths[-1], paths.count("/text-to-speech")) == ("/speech-to-text", "/text-to-speech", 1)
 
 
 def test_concurrent_calls_cannot_exceed_the_cap(client, monkeypatch, db):
@@ -2383,16 +2539,51 @@ def test_llm_add_customer_keeps_only_a_name_that_was_heard(client, live):
 
 
 def test_source_says_who_decided(client, live, monkeypatch):
-    live["handler"] = lambda request: route_reply(intent="record_udhaar", command="Ramesh Gupta 20 rupaye udhaar")
-    agreed = process(client, "Ramesh Gupta ka 20 rupaye udhaar likho")
-    assert (agreed["source"], agreed["totals"]["credit_sale_paise"]) == ("sarvam-105b", 2_000)
+    live["handler"] = lambda request: route_reply(intent="navigate", tab="analytics")
+    rescued = process(client, "arre woh graph wali cheez saamne lao")
+    assert (rescued["source"], rescued["navigate_to"]) == ("sarvam-105b", "analytics")
 
-    live["handler"] = lambda request: route_reply(intent="navigate", tab="home")  # disagrees with the money
-    overruled = process(client, "Ramesh Gupta ka 20 rupaye udhaar likho")
-    assert (overruled["source"], overruled["intent"]) == ("deterministic", "credit_sale")
+    live["requests"].clear()
+    complete = process(client, "Ramesh Gupta ka 20 rupaye udhaar likho")  # fast path: no LLM call
+    assert (complete["source"], complete["totals"]["credit_sale_paise"]) == ("deterministic", 2_000)
+    assert live["requests"] == []
 
     live["handler"] = lambda request: httpx.Response(500)
     assert process(client, "Aaj ka hisaab kya hai?")["source"] == "deterministic"
+
+
+@pytest.mark.parametrize("text,intent", [
+    ("Ramesh Gupta ka 20 rupaye udhaar likho", "credit_sale"),
+    ("Ramesh Gupta ne 500 jama kiye", "payment_received"),
+    ("Cash mein 3 litre doodh bika", "cash_sale"),
+    ("Ramesh Gupta ko 2 kilo cheeni, nahi, 5 kilo kar do", "credit_sale"),
+    ("Analytics dikhao", "navigate"),
+    ("Screen English mein karo", "change_ui_language"),
+])
+def test_complete_commands_take_the_fast_path_without_the_llm(client, live, text, intent):
+    live["handler"] = lambda request: pytest.fail("a complete command must not wait for the LLM")
+    result = process(client, text)
+    assert (result["intent"], result["source"]) == (intent, "deterministic")
+    assert live["requests"] == []
+
+
+def test_complete_stock_change_takes_the_fast_path(client, live):
+    live["handler"] = lambda request: pytest.fail("a stock change must not wait for the LLM")
+    result = process(client, "20 kilo cheeni stock mein add karo")
+    assert (result["intent"], result["source"]) == ("stock_add", "deterministic")
+    assert live["requests"] == []
+
+
+def test_llm_router_asks_for_a_short_reply_without_reasoning(client, live):
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return route_reply(intent="unknown")
+
+    live["handler"] = handler
+    process(client, "arre woh graph wali cheez saamne lao")
+    assert (seen[0]["max_tokens"], seen[0]["reasoning_effort"]) == (180, None)
 
 
 def test_source_in_demo_mode_and_parse_alias(client):
@@ -2474,7 +2665,7 @@ def test_pin_speech_never_reaches_the_llm(client, live, text):
 def test_live_tts_waits_longer_than_other_calls(client, live, monkeypatch):
     from app import limits
 
-    assert (limits.TTS_TIMEOUT_SECONDS, limits.UPSTREAM_TIMEOUT_SECONDS) == (8.0, 7.0)
+    assert (limits.TTS_TIMEOUT_SECONDS, limits.UPSTREAM_TIMEOUT_SECONDS) == (4.0, 7.0)
     monkeypatch.setattr(limits, "UPSTREAM_TIMEOUT_SECONDS", 0.2)
     monkeypatch.setattr(limits, "TTS_TIMEOUT_SECONDS", 1.5)
 
@@ -2493,7 +2684,8 @@ def test_the_app_waits_longer_for_speech_than_the_server_does():
 
     source = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "voice.js").read_text(encoding="utf-8")
     wait_ms = int(re.search(r"FETCH_LIMIT_MS = (\d+)", source).group(1))
-    assert wait_ms >= limits.TTS_TIMEOUT_SECONDS * 1000 + 1000
+    # Sarvam's limit, then the neural fallback's, plus time for the round trip.
+    assert wait_ms >= (limits.TTS_TIMEOUT_SECONDS + limits.NEURAL_TTS_TIMEOUT_SECONDS) * 1000 + 1000
 
 
 def test_only_the_central_helper_uses_browser_speech():

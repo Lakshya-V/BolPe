@@ -32,9 +32,13 @@ def offline_neural_voice(monkeypatch):
         raise OSError("offline in tests")
 
     monkeypatch.setattr(neural_tts, "_fetch_mp3", offline)
+    from app import reply_audio
+
     neural_tts.reset_cooldown()
+    reply_audio.clear()  # each test starts with no cached speech
     yield
     neural_tts.reset_cooldown()
+    reply_audio.clear()
 
 
 @pytest.fixture

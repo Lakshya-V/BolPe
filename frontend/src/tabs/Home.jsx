@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, errorText } from "../api.js";
+import { api, errorText, uploadForm } from "../api.js";
 import AddCustomerSheet from "../components/AddCustomerSheet.jsx";
 import CashSaleSheet from "../components/CashSaleSheet.jsx";
 import PresetDrawer from "../components/PresetDrawer.jsx";
@@ -11,8 +11,8 @@ import { exportCsv } from "../exportCsv.js";
 import { useUi } from "../i18n/UiLanguage.jsx";
 import { rupees, timeAgo } from "../format.js";
 import {
-  MAX_SECONDS, chime, listenOnce, recognitionLanguage, recognitionSupported, recordAudio, recordingSupported, speakText,
-  stopSpeaking,
+  MAX_SECONDS, chime, listenOnce, micBlockedReason, primeReplyAudio, recognitionLanguage, recognitionSupported,
+  recordAudio, recordingSupported, speakText, stopSpeaking, unlockAudio,
 } from "../voice.js";
 
 const CHIP_IDS = ["cash_sale", "duplicate_name", "payment"];
@@ -30,7 +30,10 @@ export default function Home({
   const seenIds = useRef(null); // null until the first load, which is never highlighted
   const [presets, setPresets] = useState([]);
   const [text, setText] = useState("");
-  const [phase, setPhase] = useState("idle"); // idle | listening | processing
+  const [phase, setPhase] = useState("idle"); // idle | listening | sending | thinking
+  const [autoStop, setAutoStop] = useState(true); // false: this browser can't detect silence, tap to send
+  const [micError, setMicError] = useState(""); // stays under the mic until the next try
+  const busy = phase === "sending" || phase === "thinking";
   const [secondsLeft, setSecondsLeft] = useState(MAX_SECONDS);
   const [flow, setFlow] = useState(null);
   const [undo, setUndo] = useState(null);
@@ -125,9 +128,12 @@ export default function Home({
   async function submitText(utterance, confidence = 1) {
     const clean = utterance.trim();
     if (!clean) return;
-    setPhase("processing");
+    setMicError("");
+    setPhase("thinking");
     try {
-      const result = await api("/api/voice/process", { method: "POST", body: { text: clean, confidence } });
+      // speak: the reply's audio comes back with the result, saving a /speak round trip.
+      const result = await api("/api/voice/process", { method: "POST", body: { text: clean, confidence, speak: true } });
+      primeReplyAudio(result);
       handleResult(result, clean);
       setText("");
     } catch (error) {
@@ -142,27 +148,36 @@ export default function Home({
       capture.current?.stop();
       return;
     }
-    if (phase === "processing") return;
+    if (busy) return;
+    unlockAudio(); // first, while still inside the tap: mobile browsers only start audio from a gesture
+    setMicError("");
     const canRecord = live ? recordingSupported() : recognitionSupported();
     if (!canRecord) {
-      notify("Is browser mein mic typing nahi hai — neeche likhiye ya demo chip dabaiye", "warn");
+      const reason = micBlockedReason() || "Is browser mein mic typing nahi hai — neeche likhiye ya demo chip dabaiye";
+      setMicError(reason);
+      notify(reason, "warn");
       inputRef.current?.focus();
       return;
     }
     stopSpeaking(); // the mic must not hear the app's own voice
     chime("start");
+    setAutoStop(true);
     setPhase("listening");
     try {
       if (live) {
         capture.current = await recordAudio({ maxMs: MAX_SECONDS * 1000 });
-        const { blob, durationMs } = await capture.current.promise;
+        setAutoStop(capture.current.autoStop);
+        const { blob, durationMs, filename } = await capture.current.promise;
         chime("end");
-        setPhase("processing");
+        setPhase("sending");
         const form = new FormData();
-        form.append("file", blob, "voice.webm");
+        form.append("file", blob, filename);
         form.append("duration_ms", String(durationMs));
         form.append("language", listenLang);
-        const result = await api("/api/voice/process-audio", { method: "POST", form });
+        form.append("speak", "true");
+        const result = await uploadForm("/api/voice/process-audio", form, { onUploaded: () => setPhase("thinking") });
+        primeReplyAudio(result);
+        if (result.status === "retry") setMicError(result.prompt); // speech-to-text failed: say so on screen
         handleResult(result, result.transcript);
         setPhase("idle");
       } else {
@@ -171,6 +186,7 @@ export default function Home({
         chime("end");
         if (!heard) {
           setPhase("idle");
+          setMicError("Awaaz saaf nahi aayi, dobara boliye");
           notify("Awaaz saaf nahi aayi, dobara boliye", "warn");
           return;
         }
@@ -179,6 +195,7 @@ export default function Home({
     } catch (error) {
       chime("end");
       setPhase("idle");
+      setMicError(errorText(error));
       notify(errorText(error), "error");
     } finally {
       capture.current = null;
@@ -290,16 +307,18 @@ export default function Home({
 
       <section className="hero card" aria-label={t("home.heroRegion")}>
         <div className="mic-zone">
-          <button type="button" className={`mic-btn ${phase}`} onClick={toggleMic}
+          <button type="button" className={`mic-btn ${busy ? "processing" : phase}`} onClick={toggleMic}
             aria-label={t(phase === "listening" ? "home.micStop" : "home.micStart")}>
             <Icon name={phase === "listening" ? "stop" : "mic"} size={46} strokeWidth={2.2} />
-            <span className="mic-label">{phase === "listening" ? `${secondsLeft}s` : phase === "processing" ? "…" : t("home.micLabel")}</span>
+            <span className="mic-label">{phase === "listening" ? `${secondsLeft}s` : busy ? "…" : t("home.micLabel")}</span>
           </button>
-          <p className="mic-hint">
-            {phase === "listening"
-              ? t(live ? "home.listeningAuto" : "home.listening")
-              : t("home.micHint", { n: MAX_SECONDS })}
+          <p className={`mic-hint${busy ? " working" : ""}`} role="status" aria-live="polite">
+            {phase === "listening" ? t(live && autoStop ? "home.listeningAuto" : "home.listening")
+              : phase === "sending" ? t("home.sending")
+                : phase === "thinking" ? t("home.thinking")
+                  : t("home.micHint", { n: MAX_SECONDS })}
           </p>
+          {micError && phase === "idle" && <p className="mic-error" role="alert">{micError}</p>}
           {phase === "listening" && (
             <div className="timer-track" aria-hidden="true">
               <span style={{ transform: `scaleX(${secondsLeft / MAX_SECONDS})` }} />

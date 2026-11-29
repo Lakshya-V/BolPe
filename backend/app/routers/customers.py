@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app import database, ledger_service, offers, stock, timeutil, voice_pipeline
+from app import database, ledger_service, offers, reply_audio, stock, timeutil, voice_pipeline
 from app.auth import current_shop_id, require_shop_pin
 from app.money import format_rupees, normalize_phone
 from app.schemas import CustomerCreate, CustomerUpdate, ItemUpdate, OfferRequest
@@ -125,6 +125,7 @@ def anonymize_customer(
                WHERE id = ? AND shop_id = ?""",
             (timeutil.to_iso(timeutil.now_utc()), customer_id, shop_id),
         )
+    reply_audio.clear()  # spoken replies may have named this customer
     return {"id": customer_id, "anonymized": True, "warning": warning}
 
 

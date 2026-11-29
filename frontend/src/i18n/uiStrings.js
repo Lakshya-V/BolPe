@@ -79,6 +79,8 @@ const STRINGS = {
   "home.placeholder": ["Ya likhiye: Ramesh ko 2 kilo cheeni", "Or type: Ramesh ko 2 kilo cheeni", "या लिखिए: रमेश को 2 किलो चीनी", "உதா. ரமேஷ்க்கு 2 கிலோ சர்க்கரை"],
   "home.entryLabel": ["Entry likhiye", "Type an entry", "एंट्री लिखिए", "பதிவை எழுதுங்கள்"],
   "home.sampleCommands": ["Sample commands", "Sample commands", "उदाहरण कमांड", "மாதிரி கட்டளைகள்"],
+  "home.sending": ["Awaaz bhej rahe hain…", "Sending audio…", "आवाज़ भेज रहे हैं…", "ஒலி அனுப்பப்படுகிறது…"],
+  "home.thinking": ["Samajh rahe hain…", "Thinking…", "समझ रहे हैं…", "யோசிக்கிறோம்…"],
   "home.listeningAuto": ["Sun rahe hain… bolna band karte hi bhej denge", "Listening… sends when you stop speaking", "सुन रहे हैं… बोलना रोकते ही भेज देंगे", "கேட்கிறோம்… பேசி முடித்ததும் அனுப்பப்படும்"],
   "home.send": ["Bhejiye", "Send", "भेजिए", "அனுப்பு"],
   "home.cashSale": ["+ Cash Sale", "+ Cash Sale", "+ नकद बिक्री", "+ ரொக்க விற்பனை"],

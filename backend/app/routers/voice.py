@@ -2,13 +2,37 @@ import time
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 
-from app import config, database, ledger_service, limits, metrics, neural_tts, voice_pipeline
+from app import config, database, ledger_service, limits, metrics, reply_audio, voice_pipeline
 from app.auth import current_shop_id
 from app.money import normalize_phone
 from app.schemas import ChooseRequest, ProcessRequest, ReplyRequest, ResolveRequest, SpeakRequest
 
 router = APIRouter(prefix="/api/voice", tags=["voice"])
 _LANGUAGES = {"hi-IN", "ta-IN", "en-IN"}
+
+
+def _will_speak(result: dict) -> str | None:
+    """The sentence the app will read aloud for this result, or None when it says something else
+    (its own add-customer questions, the new-customer phone question, the undo banner)."""
+    if result.get("status") == "new_customer" or result.get("intent") == "add_customer":
+        return None
+    if result.get("intent") == "undo" and result.get("undo_group_id"):
+        return None
+    text = (result.get("speech_text") or result.get("prompt") or "")[:500].strip()
+    return text or None
+
+
+def _with_audio(result: dict, speak: bool) -> dict:
+    """Opt-in (`speak`): attach the reply's audio so the app can skip its /speak round trip.
+    Waits at most INLINE_TTS_WAIT_SECONDS; if the audio isn't ready, the fields are null and the
+    app asks /speak, which picks up the same in-progress synthesis instead of starting another."""
+    if not speak:
+        return result
+    text = _will_speak(result)
+    audio = reply_audio.get(text, result.get("reply_language") or "hi-IN", result.get("voice_gender") or "female",
+                            wait=limits.INLINE_TTS_WAIT_SECONDS) if text else None
+    result["audio_base64"], result["audio_mime"] = audio if audio else (None, None)
+    return result
 
 
 def _record(result: dict, started: float) -> dict:
@@ -44,7 +68,7 @@ def process(body: ProcessRequest, shop_id: int = Depends(current_shop_id)) -> di
     started = time.perf_counter()
     with database.connect() as conn:
         result = ledger_service.handle_utterance(conn, shop_id, body.text, body.confidence)
-    return _record(result, started)
+    return _record(_with_audio(result, body.speak), started)
 
 
 @router.post("/process-audio")
@@ -52,6 +76,7 @@ def process_audio(
     file: UploadFile = File(...),
     duration_ms: int | None = Form(default=None, ge=0),
     language: str = Form(default="hi-IN"),
+    speak: bool = Form(default=False),
     shop_id: int = Depends(current_shop_id),
 ) -> dict:
     started = time.perf_counter()
@@ -81,13 +106,13 @@ def process_audio(
                           prompt="Aaj ki live voice limit poori ho gayi. Mic dobara dabaiye ya likhiye.")
         with database.connect() as conn:
             result = ledger_service.with_voice_fields(conn, shop_id, result, language)
-        return _record(result, started)
+        return _record(_with_audio(result, speak), started)
 
     transcript, confidence = stt
     with database.connect() as conn:
         result = ledger_service.handle_utterance(conn, shop_id, transcript, confidence)
     result["transcript"] = transcript
-    return _record(result, started)
+    return _record(_with_audio(result, speak), started)
 
 
 @router.post("/resolve")
@@ -125,14 +150,9 @@ def speak(body: SpeakRequest, shop_id: int = Depends(current_shop_id)) -> dict:
     if gender is None:
         with database.connect() as conn:
             gender = ledger_service.voice_preferences(conn, shop_id)["voice_gender"]
-    live = voice_pipeline.live_voice_enabled()
-    audio, content_type = None, "audio/wav"
-    if live:
-        audio = voice_pipeline.synthesize(body.text, body.language, gender)
-    # Demo mode, or today's live allowance is used up: the no-key neural voice (if enabled).
-    # An ordinary Sarvam failure still goes straight to the browser voice.
-    if audio is None and (not live or not voice_pipeline.live_voice_active()):
-        audio, content_type = neural_tts.synthesize(body.text, body.language, gender), "audio/mpeg"
+    # Sarvam when live; on its error or timeout, in demo mode or after the daily cap, the no-key
+    # neural voice (unless NEURAL_TTS_ENABLED=false). Repeated sentences come from the cache.
+    audio = reply_audio.get(body.text, body.language, gender)
     if audio is None:
         return {"fallback": "browser", "audio_base64": None, "content_type": None}
-    return {"fallback": None, "audio_base64": audio, "content_type": content_type}
+    return {"fallback": None, "audio_base64": audio[0], "content_type": audio[1]}
