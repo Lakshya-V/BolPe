@@ -673,8 +673,43 @@ def test_live_stt_failure_falls_back_to_text(client, live, caplog, status):
                          data={"language": "hi-IN"}).json()
     assert result["status"] == "retry"
     assert result["fallback"] == "text"
+    assert result["stt_error"] is True
+    assert result["prompt"] == voice_pipeline.STT_ERROR_PROMPT
     assert f"HTTP {status}" in caplog.text
     assert_no_leaks(caplog, FAKE_KEY)
+
+
+def test_live_stt_out_of_credits_says_so_instead_of_asking_to_speak_again(client, live, caplog):
+    caplog.set_level(logging.DEBUG)
+    live["handler"] = lambda request: httpx.Response(402, json={"error": {
+        "code": "insufficient_quota_error", "message": "Insufficient credits.\nPlease top up."}})
+    result = client.post("/api/voice/process-audio", files={"file": ("v.wav", _wav(), "audio/wav")},
+                         data={"language": "hi-IN"}).json()
+    assert result["status"] == "retry" and result["stt_error"] is True
+    assert "Awaaz" not in result["prompt"]
+    line = next(r.getMessage() for r in caplog.records if "_sarvam_stt" in r.getMessage())
+    assert line == ("upstream call failed (_sarvam_stt): HTTP 402 Payment Required, "
+                    "code insufficient_quota_error, message: Insufficient credits. Please top up.")
+    assert_no_leaks(caplog, FAKE_KEY)
+
+
+def test_live_stt_error_messages_stay_out_of_chat_and_tts_logs(client, live, neural, caplog):
+    caplog.set_level(logging.DEBUG)
+    live["handler"] = lambda request: httpx.Response(400, json={"error": {
+        "code": "invalid_request_error", "message": "bad text: Ramesh Gupta ka baaki"}})
+    client.post("/api/voice/speak", json={"text": "Ramesh Gupta ka baaki", "language": "hi-IN"})
+    assert "HTTP 400" in caplog.text and "Ramesh" not in caplog.text
+
+
+def test_live_stt_silence_asks_to_speak_again(client, live, caplog):
+    caplog.set_level(logging.DEBUG)
+    live["handler"] = lambda request: httpx.Response(200, json={"request_id": "req-9", "transcript": "  "})
+    result = client.post("/api/voice/process-audio", files={"file": ("v.wav", _wav(), "audio/wav")},
+                         data={"language": "hi-IN"}).json()
+    assert result["status"] == "retry" and result["fallback"] == "text"
+    assert result["prompt"] == voice_pipeline.RETRY_PROMPT + " ya text likhiye"
+    assert "stt_error" not in result
+    assert "empty transcript (request_id req-9" in caplog.text
 
 
 def test_live_stt_rejects_audio_over_15_seconds_before_upload(client, live):
@@ -2683,7 +2718,9 @@ def test_the_app_waits_longer_for_speech_than_the_server_does():
     from app import limits
 
     source = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "voice.js").read_text(encoding="utf-8")
-    wait_ms = int(re.search(r"FETCH_LIMIT_MS = (\d+)", source).group(1))
+    fetch_limit = re.search(r"FETCH_LIMIT_MS = (\d+)", source)
+    assert fetch_limit is not None
+    wait_ms = int(fetch_limit.group(1))
     # Sarvam's limit, then the neural fallback's, plus time for the round trip.
     assert wait_ms >= (limits.TTS_TIMEOUT_SECONDS + limits.NEURAL_TTS_TIMEOUT_SECONDS) * 1000 + 1000
 

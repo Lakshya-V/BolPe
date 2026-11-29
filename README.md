@@ -181,13 +181,13 @@ npm --prefix frontend run build   # writes backend/static/
 uvicorn app.main:app --reload --app-dir backend --port 8000
 ```
 
-Run the tests (**447 tests**; they use a temporary database and block external network calls; build the UI first so the static-file tests are not skipped):
+Run the tests (**450 tests**; they use a temporary database and block external network calls; build the UI first so the static-file tests are not skipped):
 
 ```bash
 pytest -q
 ```
 
-During development, **67 headless browser checks** also passed, with speech, the microphone and audio simulated and live mode faked. That harness is not part of this repository, so `pytest` does not run them.
+During development, **68 headless browser checks** also passed, with speech, the microphone and audio simulated and live mode faked. That harness is not part of this repository, so `pytest` does not run them.
 
 For live UI reload, keep the backend running and start Vite in a second terminal (it proxies `/api` to port 8000):
 
@@ -223,7 +223,7 @@ Set `MOCK_MODE=false` and `SARVAM_API_KEY`, then restart. **Live mode has only b
 - **Money stays in Python:** a model rewrite is refused if it adds a number that wasn't said, or picks between customers with the same name. The model cannot change stock, undo or confirm. Every entry still needs your confirmation.
 - **Checking it:** each voice response has a `source` field: the model name (`sarvam-105b`) or `deterministic`.
 - **Timeouts:** 7 seconds each for speech-to-text and each model call. Sarvam speech gets 4 seconds; if it times out or fails, the `edge-tts` voice answers instead (6 seconds), then the browser voice, so replies are not silent. A money entry waits at most 7 seconds for its answer (14 for other commands, 21 for a business question). The reply's audio rides along with the answer if it is ready within 2.5 more seconds; otherwise the answer appears and the voice follows, up to 10 seconds in the worst case. On failure BolPe uses the built-in parser or template, or asks you to type. Failures are logged with the HTTP status, reason and the provider's error code, never keys or text.
-- **Recording** stops by itself after about 1.2 seconds of silence (once at least 0.4 seconds of speech is heard), or at 15 seconds, or when you tap. A longer pause in the middle of a sentence also ends it, so speak the command in one go. In a noisy shop it may not detect the silence. Audio is recorded as small mono clips (about 24 kbit/s) so uploads are quick. If the browser can't measure loudness, the hint says to tap again to send. The screen shows *Listening… → Sending audio… → Thinking…*, and microphone, upload or speech-to-text errors stay visible under the mic.
+- **Recording** stops by itself after about 1.2 seconds of silence (once at least 0.4 seconds of speech is heard), or at 15 seconds, or when you tap. A longer pause in the middle of a sentence also ends it, so speak the command in one go. In a noisy shop it may not detect the silence. Audio is recorded at the browser's default quality, with echo cancellation and noise suppression; a clip of 1000 bytes or less is treated as empty and not sent. If the browser can't measure loudness, the hint says to tap again to send. The screen shows *Listening… → Sending audio… → Thinking…*, and microphone, upload or speech-to-text errors stay visible under the mic.
 - **Phones need HTTPS** (or `localhost`) for the microphone. Opened as `http://<computer's IP>:8000`, browsers turn the mic off and BolPe says so.
 
 > A possible issue to check with a real key: Sarvam documents how to turn model reasoning off for `sarvam-105b` on `/v1` only. If `/v2` ignores the setting, replies may be empty within the 180-token limit, and those commands will show `source: deterministic`.

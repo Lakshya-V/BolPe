@@ -30,6 +30,8 @@ from app.money import to_milli, to_paise
 log = logging.getLogger("bolpe.voice")
 
 RETRY_PROMPT = "Awaaz saaf nahi aayi, dobara boliye"
+# Sarvam refused or failed the transcription (no credits, bad key, outage): not the speaker's fault.
+STT_ERROR_PROMPT = "Live voice service abhi kaam nahi kar rahi. Text likhiye ya preset chip use karein."
 CONFIRM_PROMPT = "Confirm karein?"
 LEDGER_INTENTS = frozenset({"credit_sale", "payment_received", "mixed_entry", "cash_sale"})
 COMMAND_INTENTS = frozenset(
@@ -979,10 +981,29 @@ def _error_code(response: httpx.Response) -> str:
     return code if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,60}", code) else "-"
 
 
-def _with_deadline(fn, *args, timeout: float | None = None, executor: ThreadPoolExecutor | None = None):
+def _error_message(response: httpx.Response) -> str:
+    """The provider's error message, flattened to one line and capped at 200 characters.
+
+    Only logged for speech-to-text: its input is audio, so the message cannot quote text the
+    shopkeeper said. Never call this for chat or TTS errors."""
+    try:
+        body = response.json()
+    except ValueError:
+        return "-"
+    error = body.get("error") if isinstance(body, dict) else None
+    message = (error.get("message") if isinstance(error, dict) else None) or (
+        body.get("detail") or body.get("message") if isinstance(body, dict) else None)
+    if not isinstance(message, str):
+        return "-"
+    return re.sub(r"\s+", " ", message).strip()[:200] or "-"
+
+
+def _with_deadline(fn, *args, timeout: float | None = None, executor: ThreadPoolExecutor | None = None,
+                   log_message: bool = False):
     """Run an upstream call with a hard wall-clock cap; None on timeout or error.
 
-    Failures are logged with the HTTP status, reason and error code only: no keys, no text."""
+    Failures are logged with the HTTP status, reason and error code: no keys, no text. With
+    `log_message` (speech-to-text only) the provider's error message is added too."""
     limit = timeout or limits.UPSTREAM_TIMEOUT_SECONDS
     future = (executor or _EXECUTOR).submit(fn, *args)
     name = getattr(fn, "__name__", "call")
@@ -994,8 +1015,13 @@ def _with_deadline(fn, *args, timeout: float | None = None, executor: ThreadPool
     except httpx.HTTPStatusError as error:
         metrics_module.incr("upstream_errors")
         response = error.response
-        log.warning("upstream call failed (%s): HTTP %s %s, code %s", name, response.status_code,
-                    response.reason_phrase, _error_code(response))
+        if log_message:
+            log.warning("upstream call failed (%s): HTTP %s %s, code %s, message: %s", name,
+                        response.status_code, response.reason_phrase, _error_code(response),
+                        _error_message(response))
+        else:
+            log.warning("upstream call failed (%s): HTTP %s %s, code %s", name, response.status_code,
+                        response.reason_phrase, _error_code(response))
     except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
         metrics_module.incr("upstream_errors")
         log.warning("upstream call failed (%s): %s", name, type(error).__name__)
@@ -1012,7 +1038,11 @@ def _client(timeout: float | None = None) -> httpx.Client:
     return _HTTP
 
 
-def _sarvam_stt(audio: bytes, filename: str, content_type: str, language: str) -> tuple[str, float] | None:
+def _sarvam_stt(audio: bytes, filename: str, content_type: str, language: str) -> tuple[str, float]:
+    """("", 0.0) when Sarvam heard nothing; raises on an HTTP error (no credits, bad key, ...).
+
+    `language` is always a concrete code (hi-IN / en-IN / ta-IN, checked by the router), and the
+    MIME type is sent bare ("audio/webm", never "audio/webm;codecs=opus")."""
     response = _client().post(
         f"{_SARVAM_BASE}/speech-to-text",
         headers={"api-subscription-key": config.SARVAM_API_KEY},
@@ -1021,9 +1051,13 @@ def _sarvam_stt(audio: bytes, filename: str, content_type: str, language: str) -
         timeout=limits.UPSTREAM_TIMEOUT_SECONDS,
     )
     response.raise_for_status()
-    transcript = response.json().get("transcript")
+    body = response.json()
+    transcript = body.get("transcript")
     if not isinstance(transcript, str) or not transcript.strip():
-        return None
+        request_id = body.get("request_id")
+        log.warning("speech-to-text returned an empty transcript (request_id %s, %d audio bytes)",
+                    request_id if isinstance(request_id, str) and len(request_id) <= 80 else "-", len(audio))
+        return "", 0.0
     return transcript.strip()[:500], 0.9  # Sarvam STT returns no per-utterance confidence
 
 
@@ -1074,10 +1108,13 @@ def _sarvam_tts(text: str, language: str, speaker: str) -> str | None:
 
 
 def transcribe(audio: bytes, filename: str, content_type: str, language: str) -> tuple[str, float] | None:
+    """(transcript, confidence); ("", 0.0) when nothing was heard; None when live voice is off,
+    the daily cap is reached, or Sarvam failed or timed out."""
     if not live_voice_enabled() or not api_usage.reserve():
         return None
     metrics_module.incr("upstream_stt_calls")
-    return _with_deadline(_sarvam_stt, audio, filename or "voice.webm", content_type or "audio/webm", language)
+    return _with_deadline(_sarvam_stt, audio, filename or "voice.webm", content_type or "audio/webm", language,
+                          log_message=True)
 
 
 def llm_route(text: str) -> dict | None:

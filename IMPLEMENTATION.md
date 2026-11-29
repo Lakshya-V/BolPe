@@ -257,7 +257,7 @@ idle ─► listening ─► POST /api/voice/process (or /parse, /process-audio)
 
 **1. Capture.** Tapping **बोलिए / Speak** plays a chime and starts a 15-second countdown.
 - *Demo:* browser speech recognition produces text and a confidence value, which go to `/api/voice/process`.
-- *Live:* recording stops after about 1.2 s of quiet once at least 400 ms of continuous speech has been heard (Web Audio loudness detection), on a second tap, or at 15 s; a longer mid-sentence pause also ends it. The mic is requested as mono 16 kHz with echo cancellation and noise suppression, and `MediaRecorder` at 24 kbit/s, each retried with browser defaults if refused. `MediaRecorder` audio goes to `/api/voice/process-audio`. The server rejects clips over 2 MB or longer than 15 seconds (with 0.5 s tolerance). WAV length is measured from the file; for other formats the client's declared duration is used. If STT fails, the response is `retry` with a text fallback.
+- *Live:* recording stops after about 1.2 s of quiet once at least 400 ms of continuous speech has been heard (Web Audio loudness detection), on a second tap, or at 15 s; a longer mid-sentence pause also ends it. The mic is requested with echo cancellation and noise suppression only (retried with `{audio: true}` if refused), and `MediaRecorder` uses the browser's own bitrate. Recordings of 1000 bytes or less are rejected before upload. `MediaRecorder` audio goes to `/api/voice/process-audio`. The server rejects clips over 2 MB or longer than 15 seconds (with 0.5 s tolerance). WAV length is measured from the file; for other formats the client's declared duration is used. If STT fails, the response is `retry` with a text fallback.
 - Typed text, chips and presets skip straight to `/api/voice/process`.
 
 **2. Parse.** In live mode the [intent router](#310-live-intent-routing) then decides whether to use the LLM's reading. The parser normalizes the text, splits it into segments, applies corrections, converts quantities and finds matching customers. Intent comes from keywords and the extracted lines.
@@ -596,7 +596,7 @@ npm --prefix frontend run build   # otherwise the static-file tests are skipped
 pytest -q
 ```
 
-The suite has **447 tests** (counting parameterized cases) in `tests/test_bolpe.py`. Database tests use a fresh temporary SQLite file, guards block real `httpx` and `aiohttp` calls, and the neural voice is simulated. Tests lower the bcrypt cost for speed.
+The suite has **450 tests** (counting parameterized cases) in `tests/test_bolpe.py`. Database tests use a fresh temporary SQLite file, guards block real `httpx` and `aiohttp` calls, and the neural voice is simulated. Tests lower the bcrypt cost for speed.
 
 | Area | Tests | What is verified |
 | --- | :---: | --- |
@@ -640,6 +640,6 @@ The suite has **447 tests** (counting parameterized cases) in `tests/test_bolpe.
 
 Several live-mode tests also check that a fake API key, and where relevant the spoken or generated text, do not appear in captured logs.
 
-**Browser checks (not in the repository).** During development, 67 headless Chrome checks passed against a temporary database, with speech recognition, speech output, the microphone and its loudness simulated, and live mode faked by intercepting requests. They covered the main UI flows, Display Language layout at 390 and 360 px, hands-free forms, screen language by voice, the Sample commands link, silence auto-stop, the *Listening / Sending audio / Thinking* status, recording without Web Audio, a refused mic permission shown on screen, iPhone-style `audio/mp4` uploads named `.m4a`, inline reply audio played without a `/speak` request, and the mono / 24 kbit/s mic request with its fallbacks. The harness is not committed, so they cannot be rerun from this repository.
+**Browser checks (not in the repository).** During development, 68 headless Chrome checks passed against a temporary database, with speech recognition, speech output, the microphone and its loudness simulated, and live mode faked by intercepting requests. They covered the main UI flows, Display Language layout at 390 and 360 px, hands-free forms, screen language by voice, the Sample commands link, silence auto-stop, the *Listening / Sending audio / Thinking* status, recording without Web Audio, a refused mic permission shown on screen, iPhone-style `audio/mp4` uploads named `.m4a`, inline reply audio played without a `/speak` request, the echo-cancellation / noise-suppression mic request at the default bitrate with its fallback, recordings of 1000 bytes or less never uploaded, and a Sarvam failure shown instead of "speak again". The harness is not committed, so they cannot be rerun from this repository.
 
 **Not covered by the suite:** React UI behaviour (including the hands-free timing), real microphones, installed voices and browsers, the Docker build and runtime, and real Sarvam or OpenAI responses. Tests for the accuracy check cover unsupplied digits only, not the gaps described under [Accuracy guards](#current-limitations).

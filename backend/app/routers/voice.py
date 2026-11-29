@@ -92,7 +92,7 @@ def process_audio(
         raise HTTPException(status_code=413, detail=f"Recording {limits.MAX_RECORDING_SECONDS} second se lambi hai")
 
     stt = voice_pipeline.transcribe(audio, file.filename or "voice.webm", file.content_type or "audio/webm", language)
-    if stt is None:
+    if stt is None or not stt[0]:
         live = voice_pipeline.live_voice_enabled()
         result = ledger_service._empty_response("unknown", 0.0)
         result.update(
@@ -104,6 +104,9 @@ def process_audio(
         if live and not voice_pipeline.live_voice_active():
             result.update(live_limit_reached=True,
                           prompt="Aaj ki live voice limit poori ho gayi. Mic dobara dabaiye ya likhiye.")
+        elif live and stt is None:
+            # Sarvam refused or failed (e.g. HTTP 402 no credits): asking to speak again won't help.
+            result.update(stt_error=True, prompt=voice_pipeline.STT_ERROR_PROMPT)
         with database.connect() as conn:
             result = ledger_service.with_voice_fields(conn, shop_id, result, language)
         return _record(_with_audio(result, speak), started)

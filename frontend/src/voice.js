@@ -5,10 +5,11 @@ const SILENCE_MS = 1200; // quiet for this long after speech means the shopkeepe
 const MIN_SPEECH_MS = 400; // this much continuous sound before it counts as speech (not a click or tap)
 const SAMPLE_MS = 100; // watchSilence() measures loudness this often
 
-// Small mono uploads: speech needs little bandwidth, and smaller files reach Sarvam sooner.
-// Plain values are "ideal" constraints, so a browser that can't honour one still gives a mic.
-const MIC_CONSTRAINTS = { channelCount: 1, sampleRate: 16000, echoCancellation: true, noiseSuppression: true };
-const AUDIO_BITS_PER_SECOND = 24000;
+// Only echo cancellation and noise suppression, at the browser's own sample rate and bitrate:
+// forcing 16 kHz or a low bitrate risks odd recordings on some phones. Plain values are "ideal"
+// constraints, so a browser that can't honour one still gives a mic.
+const MIC_CONSTRAINTS = { echoCancellation: true, noiseSuppression: true };
+const MIN_UPLOAD_BYTES = 1000; // anything smaller is a header with no real audio in it
 
 let audioContext;
 
@@ -219,14 +220,10 @@ export async function recordAudio({ maxMs = MAX_SECONDS * 1000 } = {}) {
   }
   let recorder;
   try {
-    recorder = new MediaRecorder(stream, { audioBitsPerSecond: AUDIO_BITS_PER_SECOND });
-  } catch {
-    try {
-      recorder = new MediaRecorder(stream); // the browser rejected the bitrate option
-    } catch (error) {
-      stream.getTracks().forEach((track) => track.stop());
-      throw new Error(micErrorMessage(error));
-    }
+    recorder = new MediaRecorder(stream);
+  } catch (error) {
+    stream.getTracks().forEach((track) => track.stop());
+    throw new Error(micErrorMessage(error));
   }
   const chunks = [];
   const started = performance.now();
@@ -253,7 +250,7 @@ export async function recordAudio({ maxMs = MAX_SECONDS * 1000 } = {}) {
       const type = recorder.mimeType || chunks[0]?.type || "audio/webm";
       const blob = new Blob(chunks, { type });
       if (failed) return reject(new Error(failed));
-      if (!blob.size) return reject(new Error("Awaaz record nahi hui — mic dobara dabakar boliye"));
+      if (blob.size <= MIN_UPLOAD_BYTES) return reject(new Error("Awaaz record nahi hui — mic dobara dabakar boliye"));
       return resolve({
         blob,
         filename: audioFileName(type),
