@@ -155,6 +155,7 @@ _ADDED_COLUMNS = (
     ("items", "stock_epoch", "INTEGER NOT NULL DEFAULT 0"),
     ("ledger_entries", "stock_deducted_milli", "INTEGER"),
     ("ledger_entries", "stock_epoch", "INTEGER"),
+    ("shops", "voice_defaults_applied", "TEXT"),  # last DEFAULT_VOICE_* pair applied, e.g. "en-IN/male"
 )
 
 
@@ -220,6 +221,22 @@ def _rebuild_ledger_for_cash_sales(connection: sqlite3.Connection) -> None:
         connection.execute("PRAGMA foreign_keys=ON;")
 
 
+def _apply_voice_defaults(connection: sqlite3.Connection) -> None:
+    """Set the configured default Voice Language and voice once per configured value.
+
+    New shops and existing ones (e.g. a Docker volume from an earlier build) get it on the next
+    start; after that a choice made in Settings is never overwritten, until the configured
+    default itself changes. Nothing configured: nothing happens.
+    """
+    language, gender = config.DEFAULT_VOICE_LANGUAGE, config.DEFAULT_VOICE_GENDER
+    if (language, gender) == ("auto", "female"):
+        return
+    wanted = f"{language}/{gender}"
+    connection.execute(
+        "UPDATE shops SET preferred_language = ?, voice_gender = ?, voice_defaults_applied = ? "
+        "WHERE voice_defaults_applied IS NOT ?", (language, gender, wanted, wanted))
+
+
 def initialize_db() -> None:
     from app import seed  # local import avoids a cycle
 
@@ -233,3 +250,4 @@ def initialize_db() -> None:
             _migrate(connection)
             if connection.execute("SELECT 1 FROM shops LIMIT 1").fetchone() is None:
                 seed.seed_demo_shop(connection)
+            _apply_voice_defaults(connection)

@@ -7,6 +7,10 @@ UPSTREAM_TIMEOUT_SECONDS = 7.0  # per speech-to-text or LLM call; live networks 
 # Sarvam speech; on timeout or error the edge-tts voice (NEURAL_TTS_TIMEOUT_SECONDS) answers instead,
 # so a reply waits at most 4 + 6 s. voice.js waits a little longer than both together.
 TTS_TIMEOUT_SECONDS = 4.0
+# Spoken replies a little faster than normal speech (Sarvam `pace`, edge-tts `rate`): the
+# "Confirm karein?" prompt ends ~0.5 s sooner, so the mic opens sooner. Still natural.
+TTS_PACE = 1.1
+NEURAL_TTS_RATE = "+10%"
 MAX_RECORDING_SECONDS = 15
 MAX_AUDIO_BYTES = 2 * 1024 * 1024
 RETRY_CONFIDENCE = 0.65

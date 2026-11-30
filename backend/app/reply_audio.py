@@ -60,8 +60,9 @@ def _produce(job: tuple, text: str, language: str, gender: str) -> Audio | None:
         if voice_pipeline.live_voice_enabled():
             audio = voice_pipeline.synthesize(text, language, gender)
             if audio:
-                _store(("sarvam", language, gender, text), (audio, "audio/wav"))
-                return audio, "audio/wav"
+                mime = "audio/wav" if audio.startswith("UklGR") else "audio/mpeg"  # "RIFF" = WAV
+                _store(("sarvam", language, gender, text), (audio, mime))
+                return audio, mime
         audio = neural_tts.synthesize(text, language, gender)
         if audio:
             _store(("neural", language, gender, text), (audio, "audio/mpeg"))

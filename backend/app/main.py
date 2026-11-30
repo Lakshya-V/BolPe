@@ -5,7 +5,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app import voice_pipeline
+from app import config, voice_pipeline
 from app.database import initialize_db
 from app.routers import analytics, customers, ledger, settings, voice
 
@@ -34,6 +34,8 @@ def health() -> dict:
     status = {"status": "ok", "voice_mode": "live" if active else "demo", "mock_mode": not configured}
     if configured and not active:
         status["live_limit_reached"] = True
+    if config.DEFAULT_UI_LANGUAGE != "hinglish":  # only when a deployment sets one
+        status["default_ui_language"] = config.DEFAULT_UI_LANGUAGE
     return status
 
 

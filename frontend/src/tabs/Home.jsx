@@ -160,6 +160,8 @@ export default function Home({
       return;
     }
     stopSpeaking(); // the mic must not hear the app's own voice
+    // Live: open the connection to Sarvam while the shopkeeper is still speaking.
+    if (live) api("/api/voice/warm", { method: "POST" }).catch(() => {});
     chime("start");
     setAutoStop(true);
     setPhase("listening");

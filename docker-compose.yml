@@ -16,6 +16,11 @@ services:
       NEURAL_TTS_ENABLED: ${NEURAL_TTS_ENABLED:-true}
       # Paid Sarvam/OpenAI calls per day (IST) before falling back to built-in features; 0 = unlimited
       LIVE_API_DAILY_LIMIT: ${LIVE_API_DAILY_LIMIT:-150}
+      # Defaults for this deployment: English replies in a male voice, English screen text.
+      # Applied once; a choice made later in Settings is kept.
+      DEFAULT_VOICE_LANGUAGE: ${DEFAULT_VOICE_LANGUAGE:-en-IN}
+      DEFAULT_VOICE_GENDER: ${DEFAULT_VOICE_GENDER:-male}
+      DEFAULT_UI_LANGUAGE: ${DEFAULT_UI_LANGUAGE:-en}
       DATABASE_PATH: /app/data/bolpe.db
     volumes:
       - bolpe-data:/app/data

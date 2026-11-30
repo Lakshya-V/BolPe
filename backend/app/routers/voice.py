@@ -138,6 +138,13 @@ def resolve(body: ResolveRequest, shop_id: int = Depends(current_shop_id)) -> di
         )
 
 
+@router.post("/warm")
+def warm() -> dict:
+    """The mic was tapped: open the connection to Sarvam while the shopkeeper speaks. No data sent."""
+    voice_pipeline.warm_up()
+    return {"ok": True}
+
+
 @router.post("/confirm-reply")
 def confirm_reply(body: ReplyRequest) -> dict:
     """Hands-free answer to the confirmation pop-up. Classifies only; writes nothing."""

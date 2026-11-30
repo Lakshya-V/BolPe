@@ -45,7 +45,7 @@ async def _fetch_mp3(text: str, voice: str) -> bytes:
     import edge_tts  # imported lazily so a broken install can never stop the app booting
 
     audio = bytearray()
-    async for chunk in edge_tts.Communicate(text, voice).stream():
+    async for chunk in edge_tts.Communicate(text, voice, rate=limits.NEURAL_TTS_RATE).stream():
         if chunk["type"] == "audio":
             audio.extend(chunk["data"])
     return bytes(audio)

@@ -17,7 +17,7 @@ const TABS = [
 const PIN_TTL_MS = 2 * 60 * 1000; // verified PIN lives in memory only, briefly
 
 export default function App() {
-  const { t } = useUi();
+  const { t, applyDeploymentDefault } = useUi();
   const [tab, setTab] = useState("home");
   const [health, setHealth] = useState(null);
   const [settings, setSettings] = useState(null);
@@ -44,9 +44,14 @@ export default function App() {
   }, [toast]);
 
   useEffect(() => {
-    api("/api/health").then(setHealth).catch(() => setHealth({ status: "down" }));
+    api("/api/health")
+      .then((status) => {
+        setHealth(status);
+        if (status.default_ui_language) applyDeploymentDefault(status.default_ui_language);
+      })
+      .catch(() => setHealth({ status: "down" }));
     api("/api/settings").then(setSettings).catch(() => {});
-  }, [refreshKey]);
+  }, [refreshKey, applyDeploymentDefault]);
 
   const forgetPin = useCallback(() => {
     pinCache.current = null;

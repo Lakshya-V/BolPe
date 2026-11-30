@@ -14,6 +14,7 @@ No `.env` file and no API keys are needed: the app starts with `MOCK_MODE=true`,
 
 - Stop with `Ctrl+C`. Data persists in the `bolpe-data` Docker volume.
 - Reset the demo data with `docker compose down -v` (**this permanently deletes the ledger**).
+- Docker starts in English with a male reply voice (`DEFAULT_VOICE_LANGUAGE=en-IN`, `DEFAULT_VOICE_GENDER=male`, `DEFAULT_UI_LANGUAGE=en` in `docker-compose.yml`). This is applied once, also to existing data; change it in Settings at any time.
 
 ## 2. Demo guide
 
@@ -181,13 +182,13 @@ npm --prefix frontend run build   # writes backend/static/
 uvicorn app.main:app --reload --app-dir backend --port 8000
 ```
 
-Run the tests (**538 tests**; they use a temporary database and block external network calls; build the UI first so the static-file tests are not skipped):
+Run the tests (**551 tests**; they use a temporary database and block external network calls; build the UI first so the static-file tests are not skipped):
 
 ```bash
 pytest -q
 ```
 
-During development, **81 headless browser checks** also passed, with speech, the microphone and audio simulated and live mode faked. That harness is not part of this repository, so `pytest` does not run them.
+During development, **82 headless browser checks** also passed, with speech, the microphone and audio simulated and live mode faked. That harness is not part of this repository, so `pytest` does not run them.
 
 For live UI reload, keep the backend running and start Vite in a second terminal (it proxies `/api` to port 8000):
 
@@ -212,6 +213,9 @@ Everything is optional. To change a setting, copy `.env.example` to `.env`. Neve
 | `OPENAI_API_KEY` | blank | Used when `LLM_PROVIDER=openai` |
 | `NEURAL_TTS_ENABLED` | `true` | Demo-mode `edge-tts` voices. `false` (or any value other than `true`, `1`, `yes`, `on`) uses the browser voice only |
 | `LIVE_API_DAILY_LIMIT` | `150` | Maximum Sarvam / OpenAI requests per day (IST) in live mode. `0` = unlimited; blank or invalid values mean 150 |
+| `DEFAULT_VOICE_LANGUAGE` | `auto` (`en-IN` in Docker / Render) | Voice Language to start with: `auto`, `en-IN`, `hi-IN` or `ta-IN`. Applied once to the shop, also to existing data; a later choice in Settings is kept |
+| `DEFAULT_VOICE_GENDER` | `female` (`male` in Docker / Render) | Reply voice to start with: `female` or `male` (Sarvam `priya` / `shubh`). Applied with `DEFAULT_VOICE_LANGUAGE` |
+| `DEFAULT_UI_LANGUAGE` | `hinglish` (`en` in Docker / Render) | Display Language until a user picks one on their device: `hinglish`, `en`, `hi` or `ta` |
 | `DATABASE_PATH` | `/app/data/bolpe.db` in Docker, `./data/bolpe.db` locally | SQLite file. In Docker, keep it inside `/app/data` or the data will not persist |
 
 ### Live mode (Sarvam)

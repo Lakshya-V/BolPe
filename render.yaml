@@ -15,6 +15,13 @@ services:
         value: "100"
       - key: PORT
         value: "8000"
+      # English replies in a male Sarvam voice, English screen text (applied once per value).
+      - key: DEFAULT_VOICE_LANGUAGE
+        value: "en-IN"
+      - key: DEFAULT_VOICE_GENDER
+        value: "male"
+      - key: DEFAULT_UI_LANGUAGE
+        value: "en"
       # Entered in the Render dashboard on first deploy; never stored in Git.
       - key: SARVAM_API_KEY
         sync: false

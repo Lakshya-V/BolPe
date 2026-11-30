@@ -53,6 +53,10 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "OPENAI_API_KEY", "")
     monkeypatch.setattr(config, "NEURAL_TTS_ENABLED", True)
     monkeypatch.setattr(config, "LIVE_API_DAILY_LIMIT", 150)
+    # Built-in defaults, whatever a developer's .env or a deployment sets.
+    monkeypatch.setattr(config, "DEFAULT_VOICE_LANGUAGE", "auto")
+    monkeypatch.setattr(config, "DEFAULT_VOICE_GENDER", "female")
+    monkeypatch.setattr(config, "DEFAULT_UI_LANGUAGE", "hinglish")
     monkeypatch.setattr(limits, "BCRYPT_ROUNDS", 4)  # fast hashing in tests only
 
     from app.main import app

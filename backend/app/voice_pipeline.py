@@ -15,6 +15,7 @@ import json
 import logging
 import re
 import struct
+import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
@@ -1076,9 +1077,32 @@ def _client(timeout: float | None = None) -> httpx.Client:
     each time. httpx clients are thread-safe; each request passes its own timeout."""
     global _HTTP
     if _HTTP is None:
+        # Kept open 5 minutes: commands in a shop are often minutes apart, and a fresh TLS
+        # handshake to Sarvam adds about a second to the first call.
         _HTTP = httpx.Client(timeout=limits.UPSTREAM_TIMEOUT_SECONDS,
-                             limits=httpx.Limits(max_keepalive_connections=8, keepalive_expiry=60))
+                             limits=httpx.Limits(max_keepalive_connections=8, keepalive_expiry=300))
     return _HTTP
+
+
+_last_warm = 0.0
+
+
+def warm_up() -> None:
+    """Open the HTTPS connection to Sarvam in the background (called when the mic is tapped), so
+    the recording's speech-to-text call does not pay for the handshake. Sends no key and no data,
+    is not billed, and runs at most once every 20 seconds. Errors are ignored."""
+    global _last_warm
+    if not live_voice_enabled() or time.monotonic() - _last_warm < 20:
+        return
+    _last_warm = time.monotonic()
+
+    def touch() -> None:
+        try:
+            _client().head(_SARVAM_BASE, timeout=3)
+        except Exception:  # noqa: BLE001 - only a warm-up; the real call reports real errors
+            pass
+
+    _EXECUTOR.submit(touch)
 
 
 def _sarvam_stt(audio: bytes, filename: str, content_type: str, language: str) -> tuple[str, float, str | None]:
@@ -1154,8 +1178,9 @@ def _sarvam_tts(text: str, language: str, speaker: str) -> str | None:
     response = _client().post(
         f"{_SARVAM_BASE}/text-to-speech",
         headers={"api-subscription-key": config.SARVAM_API_KEY},
+        # MP3 is ~4x smaller than the default WAV for the same speech, so phones get it sooner.
         json={"text": text[:2500], "language_code": language, "model": config.SARVAM_TTS_MODEL,
-              "speaker": speaker},
+              "speaker": speaker, "output_audio_codec": "mp3", "pace": limits.TTS_PACE},
         timeout=limits.TTS_TIMEOUT_SECONDS,
     )
     _raise_for_provider_error(response)

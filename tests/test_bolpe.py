@@ -792,7 +792,8 @@ def test_live_tts_payload_success_and_fallback(client, live, neural, caplog):
     request = live["requests"][0]
     assert str(request.url) == "https://api.sarvam.ai/text-to-speech"
     assert request.headers["api-subscription-key"] == FAKE_KEY
-    assert json.loads(request.content) == {"text": text, "language_code": "hi-IN", "model": "bulbul:v3", "speaker": "priya"}
+    assert json.loads(request.content) == {"text": text, "language_code": "hi-IN", "model": "bulbul:v3", "speaker": "priya",
+                                           "output_audio_codec": "mp3", "pace": 1.1}
 
     live["handler"] = lambda request: httpx.Response(503)
     other = "Karthik ka ₹240 baaki hai."  # a new sentence: the one above is cached now
@@ -3089,3 +3090,133 @@ def test_english_mode_asks_the_llm_for_english_only(monkeypatch):
                       "Total outstanding is ₹200, across 2 customers.")
     voice_pipeline.phrase_summary(metrics, focus, "hi-IN")
     assert "romanized Hinglish" in seen["system"]
+
+
+# ---------------------------------------------------------------- deployment defaults and reply speed
+
+
+def _voice_row(db):
+    with db() as conn:
+        row = conn.execute("SELECT preferred_language, voice_gender, voice_defaults_applied FROM shops").fetchone()
+    return tuple(row)
+
+
+def test_no_configured_defaults_keeps_auto_female_hinglish(client, db):
+    assert _voice_row(db) == ("auto", "female", None)
+    assert "default_ui_language" not in client.get("/api/health").json()
+
+
+@pytest.mark.parametrize("value,allowed,default,expected", [
+    ("en-IN", {"auto", "en-IN"}, "auto", "en-IN"), (" male ", {"female", "male"}, "female", "male"),
+    ("english", {"auto", "en-IN"}, "auto", "auto"), ("", {"hinglish", "en"}, "hinglish", "hinglish"),
+    (None, {"female", "male"}, "female", "female"),
+])
+def test_default_settings_accept_only_known_values(value, allowed, default, expected):
+    from app import config
+
+    assert config._choice(value, allowed, default) == expected
+
+
+def test_configured_english_male_defaults_apply_once_and_keep_a_later_choice(client, db, monkeypatch):
+    from app import config, database
+
+    monkeypatch.setattr(config, "DEFAULT_VOICE_LANGUAGE", "en-IN")
+    monkeypatch.setattr(config, "DEFAULT_VOICE_GENDER", "male")
+    database.initialize_db()  # the next start, e.g. `docker compose up` on an existing volume
+    assert _voice_row(db) == ("en-IN", "male", "en-IN/male")
+    result = process(client, "Karthik ko 1 kilo atta likh do")
+    assert (result["reply_language"], result["voice_gender"]) == ("en-IN", "male")
+    assert result["speech_text"].endswith("Please confirm. Say yes or no.")
+
+    client.patch("/api/settings/voice", json={"preferred_language": "hi-IN", "voice_gender": "female"})
+    database.initialize_db()  # restarting never overwrites the shopkeeper's own choice
+    assert _voice_row(db)[:2] == ("hi-IN", "female")
+
+    monkeypatch.setattr(config, "DEFAULT_VOICE_LANGUAGE", "ta-IN")  # a new deployment default applies once
+    database.initialize_db()
+    assert _voice_row(db) == ("ta-IN", "male", "ta-IN/male")
+
+
+def test_configured_defaults_reach_a_brand_new_shop(tmp_path, monkeypatch):
+    from app import config, database
+
+    monkeypatch.setattr(config, "DATABASE_PATH", str(tmp_path / "new.db"))
+    monkeypatch.setattr(config, "DEFAULT_VOICE_LANGUAGE", "en-IN")
+    monkeypatch.setattr(config, "DEFAULT_VOICE_GENDER", "male")
+    database.initialize_db()
+    with database.connect() as conn:
+        row = conn.execute("SELECT preferred_language, voice_gender FROM shops").fetchone()
+    assert tuple(row) == ("en-IN", "male")
+
+
+def test_health_carries_a_configured_display_language(client, monkeypatch):
+    from app import config
+
+    monkeypatch.setattr(config, "DEFAULT_UI_LANGUAGE", "en")
+    assert client.get("/api/health").json() == {"status": "ok", "voice_mode": "demo", "mock_mode": True,
+                                                "default_ui_language": "en"}
+
+
+def test_male_english_live_reply_uses_sarvam_shubh_as_mp3(client, live):
+    client.patch("/api/settings/voice", json={"preferred_language": "en-IN", "voice_gender": "male"})
+    mp3 = base64.b64encode(b"\xff\xf3\xc0\xc4sarvam-mp3").decode()
+    live["handler"] = lambda request: httpx.Response(200, json={"audios": [mp3]})
+    spoken = client.post("/api/voice/speak", json={"text": "Saved", "language": "en-IN", "voice_gender": "male"}).json()
+    assert spoken == {"fallback": None, "audio_base64": mp3, "content_type": "audio/mpeg"}
+    body = json.loads(live["requests"][-1].content)
+    assert (body["speaker"], body["language_code"], body["output_audio_codec"], body["pace"]) == ("shubh", "en-IN", "mp3", 1.1)
+
+
+def test_demo_voice_is_asked_to_speak_a_little_faster(monkeypatch):
+    import asyncio
+    import sys
+    import types
+
+    from app import neural_tts
+
+    seen = {}
+
+    class FakeCommunicate:
+        def __init__(self, text, voice, **options):
+            seen.update(text=text, voice=voice, **options)
+
+        async def stream(self):
+            yield {"type": "audio", "data": b"mp3"}
+
+    import importlib.util
+
+    # conftest swaps `_fetch_mp3` for an offline stub; load a fresh copy to test the real one.
+    spec = importlib.util.spec_from_file_location("neural_tts_fresh", neural_tts.__file__)
+    assert spec is not None
+    assert spec.loader is not None
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    monkeypatch.setitem(sys.modules, "edge_tts", types.SimpleNamespace(Communicate=FakeCommunicate))
+    assert asyncio.run(fresh._fetch_mp3("Saved", "en-IN-PrabhatNeural")) == b"mp3"
+    assert seen == {"text": "Saved", "voice": "en-IN-PrabhatNeural", "rate": "+10%"}
+
+
+def test_warm_up_only_opens_a_keyless_connection_in_live_mode(client, live, monkeypatch):
+    import time as time_module
+
+    assert client.post("/api/voice/warm").json() == {"ok": True}
+    for _ in range(50):
+        if live["requests"]:
+            break
+        time_module.sleep(0.02)
+    assert len(live["requests"]) == 1
+    warm = live["requests"][0]
+    assert (warm.method, str(warm.url)) == ("HEAD", "https://api.sarvam.ai")
+    assert "api-subscription-key" not in warm.headers and not warm.content
+
+    client.post("/api/voice/warm")  # at most once every 20 seconds
+    time_module.sleep(0.1)
+    assert len(live["requests"]) == 1
+
+
+def test_warm_up_does_nothing_in_demo_mode(client, monkeypatch):
+    monkeypatch.setattr(voice_pipeline, "_last_warm", 0.0)
+    calls = []
+    monkeypatch.setattr(voice_pipeline, "_client", lambda timeout=None: calls.append(1))
+    assert client.post("/api/voice/warm").json() == {"ok": True}
+    assert calls == []

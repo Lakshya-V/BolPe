@@ -24,6 +24,15 @@ export function readUiLang() {
   }
 }
 
+/** True once the user has picked a Display Language on this device. */
+export function hasSavedUiLang() {
+  try {
+    return UI_LANGUAGES.some((l) => l.id === window.localStorage.getItem(STORAGE_KEY));
+  } catch {
+    return false;
+  }
+}
+
 export function saveUiLang(lang) {
   try {
     window.localStorage.setItem(STORAGE_KEY, lang);
