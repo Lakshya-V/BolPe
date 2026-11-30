@@ -86,15 +86,17 @@ Strict matching: every word must belong to the command's vocabulary.
 
 ## Hands-free confirmation
 
+The reply is heard in `en-IN` whenever `reply_language` is `en-IN` (`voice.js` `replyRecognitionLanguage`), so "yes" is not misheard. With an `en-IN` reply, `summary_query` answers use `template_summary_en` / `_SUMMARY_SYSTEM_PROMPT_EN` (English only, same grounding check). Replies use `maxAlternatives = 3`; `useHandsFree.classifyHeard` tries the top guess, then the others, and takes the first clear confirm / cancel. A reply below `MIN_REPLY_CONFIDENCE` saves nothing but is shown in a toast. Tests: 538 pytest, 79 headless browser checks.
+
 A `ready` draft's `speech_text` ends with `voice_commands.YES_NO_HINT[reply_language]` ("Haan ya nahi boliye." / "Say yes or no." / Tamil); the on-screen `prompt` is unchanged. yes, confirm, ok, haan, ji and aam confirm in every language; "ji" is not a strong yes, so "nahi ji" cancels.
 
-Listen only after the prompt finishes. Classify with `/api/voice/confirm-reply` (writes nothing): save only on a clear yes with confidence >= 0.65; unknown words, numbers or mixed signals are `unclear`. Keep tap buttons visible, and ignore late replies after a tap.
+Listen only after the prompt finishes. Classify with `/api/voice/confirm-reply` (writes nothing): save only on a clear yes with confidence >= 0.50; unknown words, numbers or mixed signals are `unclear`. Keep tap buttons visible, and ignore late replies after a tap.
 
 ## Hands-free forms
 
 `useHandsFree.js`: speak, then listen once; typing, tapping or closing cancels late replies; at most two retries, then wait.
 
-- `AddCustomerSheet.jsx`: name -> mobile or "skip" -> "Save karein?". Save only on a clear yes (confidence >= 0.65) or a tap.
+- `AddCustomerSheet.jsx`: name -> mobile or "skip" -> "Save karein?". Save only on a clear yes (confidence >= 0.50) or a tap.
 - New customer in a draft: number or "skip" goes on to "Confirm karein?"; "nahi" cancels.
 - Which customer: `/api/voice/choose` (writes nothing); ambiguous or negated answers choose nobody.
 

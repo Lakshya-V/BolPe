@@ -1,0 +1,20 @@
+# Render Blueprint: one free Docker web service built from ./Dockerfile.
+# Local `docker compose up --build` does not read this file and stays in zero-key MOCK_MODE.
+services:
+  - type: web
+    name: bolpe
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: MOCK_MODE
+        value: "false"
+      - key: NEURAL_TTS_ENABLED
+        value: "true"
+      - key: LIVE_API_DAILY_LIMIT
+        value: "100"
+      - key: PORT
+        value: "8000"
+      # Entered in the Render dashboard on first deploy; never stored in Git.
+      - key: SARVAM_API_KEY
+        sync: false

@@ -99,15 +99,21 @@ export function listenOnce({ lang = "hi-IN", maxMs = MAX_SECONDS * 1000 } = {}) 
   const recognition = new Recognition();
   recognition.lang = lang;
   recognition.interimResults = false;
-  recognition.maxAlternatives = 1;
+  recognition.maxAlternatives = 3; // a short English "yes" heard in hi-IN is often only the 2nd guess
   recognition.continuous = false;
   let heard = null;
   let timer;
   const promise = new Promise((resolve, reject) => {
     recognition.onresult = (event) => {
-      const alternative = event.results[0][0];
+      const result = event.results[0];
+      const guesses = Array.from({ length: result.length }, (_, i) => result[i]);
+      const alternative = guesses[0];
       // Some browsers report 0 when they do not compute confidence.
-      heard = { transcript: alternative.transcript, confidence: alternative.confidence || 0.9 };
+      heard = {
+        transcript: alternative.transcript,
+        confidence: alternative.confidence || 0.9,
+        alternatives: guesses.map((g) => g.transcript).filter(Boolean),
+      };
     };
     recognition.onerror = (event) => {
       if (["no-speech", "aborted"].includes(event.error)) resolve(null);
@@ -265,6 +271,14 @@ export async function recordAudio({ maxMs = MAX_SECONDS * 1000 } = {}) {
   const cleanup = watchSilence(stream, stop);
   if (cleanup) stopWatching = cleanup;
   return { promise, stop, autoStop: Boolean(cleanup) };
+}
+
+/**
+ * Language to hear a spoken reply in. A reply spoken in English (English mode, or Auto that
+ * answered in English) is listened to in en-IN, so "yes" is not heard as "us".
+ */
+export function replyRecognitionLanguage(replyLanguage, listenLang) {
+  return replyLanguage === "en-IN" ? "en-IN" : listenLang;
 }
 
 /** Recognition needs one concrete language; "auto" listens in Hindi, which also catches Hinglish. */

@@ -281,7 +281,7 @@ Overpayment is not a separate status. A `ready` response with `requires_advance_
 
 **5. Confirm.** The pop-up shows what was heard, each line, and old → new balance (or **Cash Sale — No Udhaar**). **The prompt is read aloud here, before anything is saved.** When speech finishes without interruption, the browser listens once for up to 7 seconds, if it supports speech recognition (this also applies in live mode).
 - The reply goes to `/api/voice/confirm-reply`, which writes nothing and returns `confirm`, `cancel` or `unclear`.
-- `confirm` needs recognition confidence of at least 0.65 and only known yes-words, such as "haan", "yes" or "likho". Numbers, unknown words or mixed yes and no are `unclear`.
+- `confirm` needs recognition confidence of at least 0.50 (short words such as "yes" often score low) and only known yes-words, such as "haan", "yes" or "likho". Numbers, unknown words or mixed yes and no are `unclear`.
 - After silence or an unclear reply, nothing happens. The mic button listens again.
 - **Haan, likho** and **Cancel** stay visible. A tap stops listening, and a late spoken reply is ignored.
 - Confirming an overpayment sends `acknowledge_advance: true`.
@@ -320,7 +320,7 @@ A command is recognised only if every word belongs to that command's vocabulary,
 
 Low-confidence commands return `retry` and change nothing. Voice settings are not PIN-protected. On tabs other than Home, the floating mic returns to Home and starts listening.
 
-**Reply language.** Each voice response carries `reply_language`, `voice_gender` and `speech_text`. With Auto, Tamil script gives `ta-IN` and Devanagari gives `hi-IN`. Romanized speech gives `en-IN` when Sarvam detected English or it contains an English command word (add, credit, paid, payment, show, open, settings, analytics, what, how much, balance), as long as no Hindi grammar word (ko, ka, ki, ne, se, mein, hai, kitna, udhaar, jama, likho, dikhao, ...) was said; otherwise recognised Hinglish words give `hi-IN` and anything else `en-IN`. Hindi item words alone ("Add 2 kilo cheeni to Karthik") do not make a reply Hindi. The on-screen `prompt` stays in Hinglish.
+**Reply language.** Each voice response carries `reply_language`, `voice_gender` and `speech_text`. With Auto, Tamil script gives `ta-IN` and Devanagari gives `hi-IN`. Romanized speech gives `en-IN` when Sarvam detected English or it contains an English command word (add, credit, paid, payment, show, open, settings, analytics, what, how much, balance), as long as no Hindi grammar word (ko, ka, ki, ne, se, mein, hai, kitna, udhaar, jama, likho, dikhao, ...) was said; otherwise recognised Hinglish words give `hi-IN` and anything else `en-IN`. Hindi item words alone ("Add 2 kilo cheeni to Karthik") do not make a reply Hindi. The on-screen `prompt` stays in Hinglish, except business answers: with an `en-IN` reply they are written in English (template and Sarvam phrasing, same grounded numbers). A spoken answer to a pop-up is heard with `en-IN` recognition whenever the pop-up spoke in English, including in Auto. Recognition returns up to 3 guesses; the top guess is classified first and the others only if it is unclear, so an English "yes" heard in `hi-IN` is not lost. A reply below the confidence limit saves nothing and is shown on screen.
 
 **Yes / no prompt.** Before the confirmation pop-up listens, the spoken prompt ends with a hint in the reply language: "Haan ya nahi boliye." (Hindi), "Say yes or no." (English) or "ஆம் அல்லது இல்லை சொல்லுங்கள்." (Tamil). An unclear answer shows the same hint on screen in the Display Language. In every language, yes, confirm, ok, haan, ji and aam (ஆம்) confirm; "nahi ji" is still a no.
 
@@ -330,7 +330,7 @@ Low-confidence commands return `retry` and change nothing. Voice settings are no
 
 | Pop-up | Flow |
 | --- | --- |
-| Add Customer (`AddCustomerSheet.jsx`) | Name → mobile or "skip" → "Save karein?". Saves with `POST /api/customers` only after a spoken yes (confidence 0.65 or more, classified by `/api/voice/confirm-reply`) or a tap. Names and numbers are heard with `en-IN` recognition |
+| Add Customer (`AddCustomerSheet.jsx`) | Name → mobile or "skip" → "Save karein?". Saves with `POST /api/customers` only after a spoken yes (confidence 0.50 or more, classified by `/api/voice/confirm-reply`) or a tap. Names and numbers are heard with `en-IN` recognition |
 | New customer in a ledger draft | "…Naya customer jodein?" with the mobile question: a number or "skip" calls `/resolve`, which leads to the usual "Confirm karein?"; "nahi" or "cancel" drops the draft |
 | Which customer? | `/api/voice/choose` matches surname, tag, house number or position. It writes nothing; an ambiguous or negated answer chooses nobody |
 
@@ -601,7 +601,7 @@ npm --prefix frontend run build   # otherwise the static-file tests are skipped
 pytest -q
 ```
 
-The suite has **502 tests** (counting parameterized cases) in `tests/test_bolpe.py`. Database tests use a fresh temporary SQLite file, guards block real `httpx` and `aiohttp` calls, and the neural voice is simulated. Tests lower the bcrypt cost for speed.
+The suite has **538 tests** (counting parameterized cases) in `tests/test_bolpe.py`. Database tests use a fresh temporary SQLite file, guards block real `httpx` and `aiohttp` calls, and the neural voice is simulated. Tests lower the bcrypt cost for speed.
 
 | Area | Tests | What is verified |
 | --- | :---: | --- |
@@ -645,6 +645,6 @@ The suite has **502 tests** (counting parameterized cases) in `tests/test_bolpe.
 
 Several live-mode tests also check that a fake API key, and where relevant the spoken or generated text, do not appear in captured logs.
 
-**Browser checks (not in the repository).** During development, 69 headless Chrome checks passed against a temporary database, with speech recognition, speech output, the microphone and its loudness simulated, and live mode faked by intercepting requests. They covered the main UI flows, Display Language layout at 390 and 360 px, hands-free forms, screen language by voice, the Sample commands link, silence auto-stop, the *Listening / Sending audio / Thinking* status, recording without Web Audio, a refused mic permission shown on screen, iPhone-style `audio/mp4` uploads named `.m4a`, inline reply audio played without a `/speak` request, the echo-cancellation / noise-suppression mic request at the default bitrate with its fallback, recordings of 1000 bytes or less never uploaded, a Sarvam failure shown instead of "speak again", and a Devanagari name finding a Latin customer with the unclear-answer hint in the Display Language. The harness is not committed, so they cannot be rerun from this repository.
+**Browser checks (not in the repository).** During development, 79 headless Chrome checks passed against a temporary database, with speech recognition, speech output, the microphone and its loudness simulated, and live mode faked by intercepting requests. They covered the main UI flows, Display Language layout at 390 and 360 px, hands-free forms, screen language by voice, the Sample commands link, silence auto-stop, the *Listening / Sending audio / Thinking* status, recording without Web Audio, a refused mic permission shown on screen, iPhone-style `audio/mp4` uploads named `.m4a`, inline reply audio played without a `/speak` request, the echo-cancellation / noise-suppression mic request at the default bitrate with its fallback, recordings of 1000 bytes or less never uploaded, a Sarvam failure shown instead of "speak again", a Devanagari name finding a Latin customer with the unclear-answer hint in the Display Language, in Auto mode an English command heard back in `en-IN` with a spoken "Yes." saving once, and a spoken "yes" ("Yes.", "यस", "एस", or a second recognition guess) saving once in demo and live mode while a faint "yes" saves nothing but is shown on screen. The harness is not committed, so they cannot be rerun from this repository.
 
 **Not covered by the suite:** React UI behaviour (including the hands-free timing), real microphones, installed voices and browsers, the Docker build and runtime, and real Sarvam or OpenAI responses. Tests for the accuracy check cover unsupplied digits only, not the gaps described under [Accuracy guards](#current-limitations).

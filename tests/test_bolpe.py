@@ -3004,3 +3004,88 @@ def test_indic_customer_names_are_never_cut_at_vowel_signs():
     assert voice_pipeline._name_tokens("महेश कुमार") == ["महेश", "कुमार"]
     assert voice_pipeline._name_tokens("கார்த்திக் ராமன்") == ["கார்த்திக்", "ராமன்"]
     assert voice_pipeline._name_tokens("Ramesh Gupta (B-12)") == ["ramesh", "gupta", "b", "12"]
+
+
+# ---------------------------------------------------------------- English Voice Language: yes words, Q&A
+
+
+@pytest.mark.parametrize("said", ["yes", "Yes.", "YES!", "Yes please", "yeah", "Yep", "yup", "sure", "Okay.",
+                                  "ok", "confirm", "यस", "येस", "एस", "haan", "ji", "aam", "ஆம்"])
+def test_english_mode_accepts_every_yes(client, said):
+    client.patch("/api/settings/voice", json={"preferred_language": "en-IN"})
+    assert voice_pipeline.confirm_reply(said) == "confirm", said
+    response = client.post("/api/voice/confirm-reply", json={"text": said})
+    assert response.status_code == 200 and response.json()["decision"] == "confirm", said
+
+
+@pytest.mark.parametrize("said", ["No.", "no thanks", "yes no", "us", "sure 50"])
+def test_new_yes_words_never_save_on_a_no_or_a_guess(said):
+    assert voice_pipeline.confirm_reply(said) != "confirm", said
+
+
+@pytest.mark.parametrize("question", ["What are today's sales?", "Aaj ka hisaab kya hai?", "Pichle hafte ki sale aur margin?",
+                                      "Kaunsa item sabse zyada bikta hai?", "Koi restock suggestion?"])
+def test_english_mode_answers_business_questions_in_english(client, question):
+    client.patch("/api/settings/voice", json={"preferred_language": "en-IN"})
+    result = process(client, question)
+    assert result["intent"] == "summary_query" and result["status"] == "answer", question
+    assert result["reply_language"] == "en-IN"
+    for hinglish in ("udhaar likha", "bikri", "Aaj ", "Pichhle", "Salah", "sabse zyada", "baaki", "bhejiye"):
+        assert hinglish not in result["answer"], (hinglish, result["answer"])
+    assert "₹" not in result["speech_text"]
+    if "₹" in result["answer"]:
+        assert "rupees" in result["speech_text"]
+
+
+def test_english_sales_answer_is_built_from_the_same_numbers(client, db):
+    from app import ledger_service
+
+    client.patch("/api/settings/voice", json={"preferred_language": "en-IN"})
+    result = process(client, "Aaj ka hisaab kya hai?")
+    assert result["answer"].startswith("Today, ₹0 was given on credit and")
+    assert "Total outstanding is ₹7,490, across 10 customers." in result["answer"]
+    assert "Tip:" in result["answer"]
+    with db() as conn:
+        for period in ("today", "last_7_days", "last_30_days"):
+            focus = {"period": period, "topics": ["sales", "margin", "top_item", "restock", "outstanding"]}
+            m = ledger_service.summary_metrics(conn, 1, period)
+            answer, source = voice_pipeline.phrase_summary(m, focus, "en-IN")
+            assert source == "template"
+            assert voice_pipeline.is_grounded(answer, voice_pipeline.summary_facts(m, focus, True))
+
+
+def test_hindi_mode_business_answers_stay_hinglish(client):
+    client.patch("/api/settings/voice", json={"preferred_language": "hi-IN"})
+    result = process(client, "What are today's sales?")
+    assert result["reply_language"] == "hi-IN" and result["answer"].startswith("Aaj ")
+
+
+@pytest.mark.parametrize("utterance", ["Ramesh Gupta ka kitna baaki hai", "Karthik ko 1 kilo atta likh do",
+                                       "aaj ki bikri kitni hui", "Analytics dikhao", "undo karo"])
+def test_english_mode_never_switches_the_reply_back_to_hindi(client, utterance):
+    client.patch("/api/settings/voice", json={"preferred_language": "en-IN"})
+    assert process(client, utterance)["reply_language"] == "en-IN", utterance
+
+
+def test_english_mode_asks_the_llm_for_english_only(monkeypatch):
+    seen = {}
+
+    def fake_chat(system, user, key, max_tokens):
+        seen["system"] = system
+        return "Today total sales are ₹999."  # ungrounded number: the template must be used
+
+    monkeypatch.setattr(voice_pipeline, "llm_available", lambda: True)
+    monkeypatch.setattr(voice_pipeline.api_usage, "reserve", lambda: True)
+    monkeypatch.setattr(voice_pipeline, "_chat_json", fake_chat)
+    metrics = {"credit_sales_paise": 10_000, "payments_paise": 5_000, "cash_sales_paise": 0, "margin_paise": 0,
+               "costed_sales_paise": 0, "top_items": [], "total_outstanding_paise": 20_000,
+               "customers_with_dues": 2, "top_overdue": None}
+    focus = {"period": "today", "topics": ["sales", "outstanding"]}
+    answer, source = voice_pipeline.phrase_summary(metrics, focus, "en-IN")
+    assert "strictly in English" in seen["system"] and "Hinglish words" in seen["system"]
+    assert "romanized Hinglish" not in seen["system"]
+    assert source == "template"
+    assert answer == ("Today, ₹100 was given on credit and ₹50 was received. "
+                      "Total outstanding is ₹200, across 2 customers.")
+    voice_pipeline.phrase_summary(metrics, focus, "hi-IN")
+    assert "romanized Hinglish" in seen["system"]

@@ -236,10 +236,11 @@ def detect_command(tokens: list[str]) -> tuple[str, dict] | None:
 
 # ---------------------------------------------------------------- hands-free yes / no
 
-_STRONG_YES = {"haan", "ha", "han", "haa", "haanji", "yes", "yeah", "confirm", "aamaa", "aama", "aam"}
+_STRONG_YES = {"haan", "ha", "han", "haa", "haanji", "yes", "yeah", "yep", "yup", "confirm", "aamaa", "aama",
+               "aam"}
 # "ji" alone is a polite yes; "nahi ji" stays a no because "ji" is not a strong yes.
 _YES = _STRONG_YES | {"likh", "likho", "likhdo", "save", "ok", "okay", "sahi", "theek", "thik", "seri",
-                      "pakka", "done", "ji"}
+                      "pakka", "done", "ji", "sure"}
 _NO = {"nahi", "nahin", "nai", "no", "not", "dont", "don", "cancel", "mat", "rehne", "vendam", "ruko",
        "stop", "illa", "chhodo", "chodo"}
 NEGATIONS = frozenset(_NO)
@@ -339,6 +340,8 @@ def _english_speech(result: dict) -> str | None:
         return "Undoing the last entry." if result["undo_group_id"] else "There is no recent entry to undo."
     if intent in ("confirm", "cancel"):
         return "Okay." if intent == "confirm" else "Cancelled."
+    if intent == "summary_query" and status == "answer" and result.get("answer_language") == "en-IN":
+        return re.sub(r"₹\s?([\d,]+(?:\.\d+)?)", r"\1 rupees", result["prompt"]).replace("—", ",")
     return None  # e.g. business Q&A: keep the grounded Hinglish answer
 
 

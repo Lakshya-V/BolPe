@@ -81,11 +81,16 @@ def update_voice_settings(conn: sqlite3.Connection, shop_id: int, changes: dict)
     return voice_preferences(conn, shop_id)
 
 
+def reply_language(prefs: dict, detected: str) -> str:
+    """An explicit Voice Language (en-IN / hi-IN / ta-IN) always wins; only Auto uses `detected`."""
+    preferred = prefs["preferred_language"]
+    return detected if preferred == "auto" else preferred
+
+
 def with_voice_fields(conn: sqlite3.Connection, shop_id: int, response: dict, detected: str) -> dict:
     """Add the reply language, voice, and the text to read aloud."""
     prefs = voice_preferences(conn, shop_id)
-    preferred = prefs["preferred_language"]
-    language = detected if preferred == "auto" else preferred
+    language = reply_language(prefs, detected)
     response.update(reply_language=language, voice_gender=prefs["voice_gender"])
     response["speech_text"] = voice_commands.speech_text(response, language)
     return response
@@ -163,9 +168,12 @@ def _interpret(conn: sqlite3.Connection, shop_id: int, text: str, parsed: voice_
 
     if intent == "summary_query":
         focus = parsed.focus or {"period": "today", "topics": ["sales", "outstanding"]}
-        answer, source = voice_pipeline.phrase_summary(summary_metrics(conn, shop_id, focus["period"]), focus)
+        language = reply_language(voice_preferences(conn, shop_id), detected)
+        answer, source = voice_pipeline.phrase_summary(summary_metrics(conn, shop_id, focus["period"]), focus,
+                                                       language)
         metrics.incr(f"summary_answer_{source}")
-        response.update(status="answer", answer=answer, prompt=answer)
+        response.update(status="answer", answer=answer, prompt=answer,
+                        answer_language="en-IN" if language == "en-IN" else "hi-IN")
         return response
 
     if intent == "undo":

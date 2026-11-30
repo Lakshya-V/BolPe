@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, errorText } from "./api.js";
 import { chime, listenOnce, recognitionSupported, speakText } from "./voice.js";
 
-export const MIN_REPLY_CONFIDENCE = 0.65; // below this a spoken "haan" is not trusted
+export const MIN_REPLY_CONFIDENCE = 0.5; // below this a spoken "haan" / "yes" is not trusted
 const REPLY_WINDOW_MS = 8000;
 
 /**
@@ -73,8 +73,23 @@ export function useHandsFree({ speech, notify }) {
   return { ear, ask, listenAgain, stop };
 }
 
+/**
+ * Classify a heard reply: the top guess first, then the browser's other guesses, and take the
+ * first clear "confirm" / "cancel". Returns { decision, transcript }.
+ */
+export async function classifyHeard(heard) {
+  const guesses = [...new Set([heard.transcript, ...(heard.alternatives ?? [])].filter(Boolean))];
+  for (const guess of guesses) {
+    const decision = await classifyReply(guess);
+    if (decision !== "unclear") return { decision, transcript: guess };
+  }
+  return { decision: "unclear", transcript: heard.transcript };
+}
+
 /** "confirm" | "cancel" | "unclear", classified by the server, which writes nothing. */
 export async function classifyReply(text) {
-  const { decision } = await api("/api/voice/confirm-reply", { method: "POST", body: { text } });
+  // "Yes." / "OK!" -> "yes" / "ok"; the server also normalizes, so this only tidies the request.
+  const tidy = text.trim().toLowerCase().replace(/[.!?,।]+$/u, "").trim();
+  const { decision } = await api("/api/voice/confirm-reply", { method: "POST", body: { text: tidy } });
   return decision;
 }

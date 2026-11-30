@@ -116,7 +116,7 @@ _NATIVE = {
     "महिला": "female", "पुरुष": "male", "फीमेल": "female", "मेल": "male", "लगाओ": "lagao",
     "चुनो": "chuno", "बोलो": "bolo", "इंग्लिश": "english", "अंग्रेज़ी": "english", "हिंदी": "hindi",
     "हिन्दी": "hindi", "तमिल": "tamil", "सीएसवी": "csv", "एक्सपोर्ट": "export", "पिन": "pin",
-    "बदलो": "badlo", "यस": "yes", "येस": "yes", "ओके": "ok", "कैंसल": "cancel", "कैंसिल": "cancel",
+    "बदलो": "badlo", "यस": "yes", "येस": "yes", "एस": "yes", "ओके": "ok", "कैंसल": "cancel", "कैंसिल": "cancel",
     "मत": "mat", "जी": "ji",
     # Stock and offers
     "चावल": "chawal", "அரிசி": "arisi", "स्टॉक": "stock", "स्टाक": "stock", "ஸ்டாக்": "stock",
@@ -790,6 +790,7 @@ def _classify(tokens: list[str], lines: list[dict], any_numeric: bool) -> str:
 # ---------------------------------------------------------------- business Q&A phrasing
 
 _PERIOD_LABEL = {"today": "Aaj", "last_7_days": "Pichhle 7 din mein", "last_30_days": "Pichhle 30 din mein"}
+_PERIOD_LABEL_EN = {"today": "Today", "last_7_days": "In the last 7 days", "last_30_days": "In the last 30 days"}
 _NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
 _SUMMARY_SYSTEM_PROMPT = (
     "You are the voice of a kirana shop's khata app. Turn the JSON metrics into a short spoken answer "
@@ -800,14 +801,19 @@ _SUMMARY_SYSTEM_PROMPT = (
     "if a value is missing, leave that topic out. Always call profit 'Margin on Sales', never cash profit. "
     'Reply with JSON only: {"answer": "<spoken answer>"}'
 )
+# English Voice Language: the same rules, but the answer must be in English only.
+_SUMMARY_SYSTEM_PROMPT_EN = (
+    _SUMMARY_SYSTEM_PROMPT.replace("in simple romanized Hinglish", "in simple English")
+    + " Respond strictly in English: no Hindi or Hinglish words."
+)
 
 
-def summary_facts(metrics: dict, focus: dict) -> dict:
+def summary_facts(metrics: dict, focus: dict, english: bool = False) -> dict:
     """Pre-formatted, display-ready facts. The only data the LLM ever sees."""
     from app.money import UNIT_LABEL, format_qty, format_rupees
 
     topics = focus["topics"]
-    facts: dict = {"period": _PERIOD_LABEL[focus["period"]], "topics": topics}
+    facts: dict = {"period": (_PERIOD_LABEL_EN if english else _PERIOD_LABEL)[focus["period"]], "topics": topics}
     if "sales" in topics:
         facts["udhaar_likha"] = format_rupees(metrics["credit_sales_paise"])
         facts["jama_hua"] = format_rupees(metrics["payments_paise"])
@@ -827,26 +833,31 @@ def summary_facts(metrics: dict, focus: dict) -> dict:
     if "outstanding" in topics:
         facts["kul_baaki"] = format_rupees(metrics["total_outstanding_paise"])
         facts["customers_with_dues"] = metrics["customers_with_dues"]
-    facts["tip"] = _tip(metrics, topics)
+    facts["tip"] = _tip(metrics, topics, english)
     return facts
 
 
-def _tip(metrics: dict, topics: list[str]) -> str | None:
+def _tip(metrics: dict, topics: list[str], english: bool = False) -> str | None:
     """One tip grounded in item_stats (restock) or aged balances (overdue)."""
     from app.money import UNIT_LABEL, format_qty, format_rupees
 
     restock = None
     if metrics["top_items"]:
         top = max(metrics["top_items"], key=lambda i: i["quantity_milli"])
-        restock = (f"{top['name']} sabse zyada bik raha hai ({format_qty(top['quantity_milli'])} "
-                   f"{UNIT_LABEL[top['unit']]} ab tak) — iska stock check kar lijiye.")
+        qty = f"{format_qty(top['quantity_milli'])} {UNIT_LABEL[top['unit']]}"
+        restock = (f"{top['name']} is selling the most ({qty} so far) — please check its stock." if english
+                   else f"{top['name']} sabse zyada bik raha hai ({qty} ab tak) — iska stock check kar lijiye.")
     overdue = None
     if metrics["top_overdue"]:
         c = metrics["top_overdue"]
-        if c["overdue_30_plus_paise"] > 0:
-            overdue = f"{c['name']} ka {format_rupees(c['overdue_30_plus_paise'])} 30 din se purana hai — reminder bhejiye."
+        old_30 = c["overdue_30_plus_paise"] > 0
+        amount = format_rupees(c["overdue_30_plus_paise"] if old_30 else c["overdue_paise"])
+        if english:
+            age = "more than 30 days" if old_30 else "more than a week"
+            overdue = f"{c['name']}'s {amount} is {age} old — send a reminder."
         else:
-            overdue = f"{c['name']} ka {format_rupees(c['overdue_paise'])} ek hafte se purana hai — reminder bhejiye."
+            age = "30 din" if old_30 else "ek hafte"
+            overdue = f"{c['name']} ka {amount} {age} se purana hai — reminder bhejiye."
     if "restock" in topics or "top_item" not in topics and not overdue:
         return restock or overdue
     return overdue or restock
@@ -877,6 +888,31 @@ def template_summary(facts: dict) -> str:
     return " ".join(parts)
 
 
+def template_summary_en(facts: dict) -> str:
+    """Deterministic English answer built only from `facts` (English Voice Language)."""
+    parts = []
+    period = facts["period"]
+    if "udhaar_likha" in facts:
+        parts.append(f"{period}, {facts['udhaar_likha']} was given on credit and {facts['jama_hua']} was received.")
+    if "cash_bikri" in facts:
+        parts.append(f"Cash sales are {facts['cash_bikri']}, and total sales are {facts['kul_bikri']}.")
+    if "margin_on_sales" in facts:
+        if facts["costed_sales"] == "₹0":
+            parts.append(f"{period}, no items with a cost price were sold, so there is no Margin on Sales.")
+        else:
+            parts.append(f"{period}, Margin on Sales is {facts['margin_on_sales']} on {facts['costed_sales']} of sales.")
+    if "top_item_so_far" in facts:
+        top = facts["top_item_so_far"]
+        parts.append(f"The top seller so far is {top['name']} — {top['quantity']}, {top['sales']}.")
+    elif "top_item" in facts["topics"]:
+        parts.append("There is no item-wise sales data yet.")
+    if "kul_baaki" in facts:
+        parts.append(f"Total outstanding is {facts['kul_baaki']}, across {facts['customers_with_dues']} customers.")
+    if facts.get("tip"):
+        parts.append(f"Tip: {facts['tip']}")
+    return " ".join(parts)
+
+
 def _allowed_numbers(value) -> set[str]:
     if isinstance(value, dict):
         return set().union(*(_allowed_numbers(v) for v in value.values())) if value else set()
@@ -891,14 +927,18 @@ def is_grounded(answer: str, facts: dict) -> bool:
     return spoken <= _allowed_numbers(facts)
 
 
-def phrase_summary(metrics: dict, focus: dict) -> tuple[str, str]:
-    """Return (answer, source). Live LLM phrasing only if grounded; otherwise the template."""
-    facts = summary_facts(metrics, focus)
-    fallback = template_summary(facts)
+def phrase_summary(metrics: dict, focus: dict, language: str = "hi-IN") -> tuple[str, str]:
+    """Return (answer, source). Live LLM phrasing only if grounded; otherwise the template.
+
+    `language` "en-IN" gives an English answer (template and LLM); anything else stays Hinglish.
+    """
+    english = language == "en-IN"
+    facts = summary_facts(metrics, focus, english)
+    fallback = template_summary_en(facts) if english else template_summary(facts)
     if not llm_available() or not api_usage.reserve():
         return fallback, "template"
     metrics_module.incr("upstream_llm_calls")
-    answer = _with_deadline(_chat_json, _SUMMARY_SYSTEM_PROMPT,
+    answer = _with_deadline(_chat_json, _SUMMARY_SYSTEM_PROMPT_EN if english else _SUMMARY_SYSTEM_PROMPT,
                             json.dumps(facts, ensure_ascii=False), "answer", 1024)
     if not answer:
         return fallback, "template"

@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { api, errorText } from "../api.js";
 import { rupees, rupeesToPaise, validMobile } from "../format.js";
 import { useUi } from "../i18n/UiLanguage.jsx";
-import { MIN_REPLY_CONFIDENCE, classifyReply, useHandsFree } from "../useHandsFree.js";
-import { chime, listenOnce, recognitionSupported, speakText } from "../voice.js";
+import { MIN_REPLY_CONFIDENCE, classifyHeard, useHandsFree } from "../useHandsFree.js";
+import { chime, listenOnce, recognitionSupported, replyRecognitionLanguage, speakText } from "../voice.js";
 import { saidCancel, saidNo, saidSkip, spokenPhone, spokenPrompts } from "../voiceForm.js";
 import Icon from "./Icon.jsx";
 import ReminderSheet from "./ReminderSheet.jsx";
@@ -23,9 +23,10 @@ const RATE_CHANGED = "Item rate changed — please preview and confirm again";
  * -> /api/ledger/commit (idempotency_key). Query answers render as an info sheet.
  */
 export default function VoiceFlow({
-  flow, live, listenLang, notify, onResult, onCommitted, onReminderSent, onClose,
+  flow, live, listenLang: settingsListenLang, notify, onResult, onCommitted, onReminderSent, onClose,
 }) {
   const { result, transcript } = flow;
+  const listenLang = replyRecognitionLanguage(result.reply_language, settingsListenLang);
   const { t } = useUi();
   const [busy, setBusy] = useState(false);
   const [ear, setEar] = useState("off"); // off | speaking | listening | waiting
@@ -57,11 +58,17 @@ export default function VoiceFlow({
       const heard = await capture.current.promise;
       if (stale()) return;
       capture.current = null;
-      if (!heard || heard.confidence < MIN_REPLY_CONFIDENCE) {
+      if (!heard) {
         setEar("waiting");
         return;
       }
-      const decision = await classifyReply(heard.transcript);
+      if (heard.confidence < MIN_REPLY_CONFIDENCE) {
+        // Too faint to save money on, but never silent: show what was heard and how to answer.
+        setEar("waiting");
+        notify(`“${heard.transcript}” — ${t("confirm.replyLabel")}`, "warn");
+        return;
+      }
+      const { decision } = await classifyHeard(heard);
       if (stale()) return;
       if (decision === "confirm") actions.current.commit();
       else if (decision === "cancel") actions.current.cancel();
@@ -331,7 +338,7 @@ function NewCustomerSheet({ result, listenLang, busy, resolve, cancel, notify })
         return resolve({ create_customer: true, customer_phone: mobile });
       }
       if (saidCancel(said) || saidNo(said)) return cancel(); // "nahi" answers "add them?"
-      const yes = heard && (await classifyReply(said)) === "confirm";
+      const yes = heard && (await classifyHeard(heard)).decision === "confirm";
       if (stale()) return undefined;
       if ((retries.current += 1) <= MAX_RETRIES) ask(yes ? prompts.phone : `${prompts.again} ${prompts.phone}`);
       return undefined;
