@@ -25,13 +25,31 @@ naya nayi jodo jodiye jao
 """.split())
 
 
-def detect_language(text: str) -> str:
-    """'ta-IN' for Tamil script, 'hi-IN' for Hindi/Hinglish, otherwise 'en-IN'."""
+# English command words. Romanized speech with one of these and no Hindi grammar word is English,
+# even if it names a Hindi item: "Add 2 kilo cheeni to Ramesh" gets an English reply.
+_ENGLISH_COMMAND = frozenset({"add", "credit", "paid", "payment", "show", "open", "settings", "analytics",
+                              "what", "balance"})
+# Hinglish words that are grammar, not item names or numbers ("cheeni", "paanch" are fine in English).
+_HINDI_GRAMMAR = _HINGLISH - frozenset("""
+rupaye rupay cheeni atta doodh nakad aadha dedh dhai paav paanch
+""".split())
+
+
+def detect_language(text: str, stt_language: str | None = None) -> str:
+    """'ta-IN' for Tamil script, 'hi-IN' for Hindi/Hinglish, otherwise 'en-IN'.
+
+    Romanized speech is English when speech-to-text detected English (`stt_language`
+    "en-IN") or it has an English command word, as long as no Hindi grammar word
+    ("ko", "ka", "hai", "kitna", "udhaar", "jama", "likho", "dikhao", ...) was said."""
     if _TAMIL.search(text or ""):
         return "ta-IN"
     if _DEVANAGARI.search(text or ""):
         return "hi-IN"
-    words = set(re.findall(r"[a-z]+", (text or "").lower()))
+    lowered = (text or "").lower()
+    words = set(re.findall(r"[a-z]+", lowered))
+    if not words & _HINDI_GRAMMAR and (
+            stt_language == "en-IN" or words & _ENGLISH_COMMAND or re.search(r"\bhow much\b", lowered)):
+        return "en-IN"
     return "hi-IN" if words & _HINGLISH else "en-IN"
 
 
@@ -218,9 +236,10 @@ def detect_command(tokens: list[str]) -> tuple[str, dict] | None:
 
 # ---------------------------------------------------------------- hands-free yes / no
 
-_STRONG_YES = {"haan", "ha", "han", "haa", "haanji", "yes", "yeah", "confirm", "aamaa", "aama"}
+_STRONG_YES = {"haan", "ha", "han", "haa", "haanji", "yes", "yeah", "confirm", "aamaa", "aama", "aam"}
+# "ji" alone is a polite yes; "nahi ji" stays a no because "ji" is not a strong yes.
 _YES = _STRONG_YES | {"likh", "likho", "likhdo", "save", "ok", "okay", "sahi", "theek", "thik", "seri",
-                      "pakka", "done"}
+                      "pakka", "done", "ji"}
 _NO = {"nahi", "nahin", "nai", "no", "not", "dont", "don", "cancel", "mat", "rehne", "vendam", "ruko",
        "stop", "illa", "chhodo", "chodo"}
 NEGATIONS = frozenset(_NO)
@@ -323,8 +342,24 @@ def _english_speech(result: dict) -> str | None:
     return None  # e.g. business Q&A: keep the grounded Hinglish answer
 
 
+# Said after "Confirm karein?", in the reply language, before the app listens for the answer.
+YES_NO_HINT = {
+    "hi-IN": "Haan ya nahi boliye.",
+    "en-IN": "Say yes or no.",
+    "ta-IN": "ஆம் அல்லது இல்லை சொல்லுங்கள்.",
+}
+
+
 def speech_text(result: dict, reply_language: str) -> str:
-    """What to read aloud. Tamil has no translated phrasing yet, so it uses English."""
+    """What to read aloud. Tamil has no translated phrasing yet, so it uses English, with the
+    yes / no hint in Tamil."""
+    text = _speech(result, reply_language)
+    if result["status"] == "ready":
+        text = f"{text} {YES_NO_HINT.get(reply_language, YES_NO_HINT['hi-IN'])}"
+    return text
+
+
+def _speech(result: dict, reply_language: str) -> str:
     if result["intent"] == "change_ui_language" and result["status"] == "action":
         return result["prompt"]  # already written in the newly chosen language
     if reply_language != "hi-IN":

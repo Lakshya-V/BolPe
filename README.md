@@ -58,7 +58,7 @@ No khata or cash entry is saved until you confirm. After confirming you have **1
 
 ### Hands-free confirmation and forms
 
-When the pop-up finishes reading the entry, it listens by itself. Say **haan**, **yes** or **likho** to save, or **nahi** or **cancel** to drop it. Anything unclear saves nothing, and the **Haan, likho** and **Cancel** buttons stay on screen. Starting a command still takes a tap on the mic.
+When the pop-up finishes reading the entry, it listens by itself. It ends with "Haan ya nahi boliye" / "Say yes or no" / the Tamil equivalent, in the reply language. Say **haan**, **ji**, **yes**, **ok**, **aam** or **likho** to save, or **nahi** or **cancel** to drop it. Anything unclear saves nothing, and the **Haan, likho** and **Cancel** buttons stay on screen. Starting a command still takes a tap on the mic.
 
 The same loop fills forms:
 
@@ -181,13 +181,13 @@ npm --prefix frontend run build   # writes backend/static/
 uvicorn app.main:app --reload --app-dir backend --port 8000
 ```
 
-Run the tests (**450 tests**; they use a temporary database and block external network calls; build the UI first so the static-file tests are not skipped):
+Run the tests (**502 tests**; they use a temporary database and block external network calls; build the UI first so the static-file tests are not skipped):
 
 ```bash
 pytest -q
 ```
 
-During development, **68 headless browser checks** also passed, with speech, the microphone and audio simulated and live mode faked. That harness is not part of this repository, so `pytest` does not run them.
+During development, **69 headless browser checks** also passed, with speech, the microphone and audio simulated and live mode faked. That harness is not part of this repository, so `pytest` does not run them.
 
 For live UI reload, keep the backend running and start Vite in a second terminal (it proxies `/api` to port 8000):
 

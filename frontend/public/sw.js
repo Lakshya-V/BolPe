@@ -23,10 +23,10 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
-    event.respondWith(fetch(request, { cache: "no-store" }));
-    return;
-  }
+  // Never touch /api/*: the browser sends it straight to the server. Routing the PIN, ledger
+  // writes and multipart audio uploads through the worker adds a hop and can break XHR upload
+  // progress and request bodies on some mobile browsers; API responses carry no cache headers.
+  if (url.pathname === "/api" || url.pathname.startsWith("/api/")) return;
 
   if (request.method !== "GET") return;
 

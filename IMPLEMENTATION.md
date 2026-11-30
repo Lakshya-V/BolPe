@@ -43,6 +43,7 @@ BolPe is a voice-first khata (shop udhaar ledger) for Indian kirana stores. This
 | `stock.py` | Opt-in stock reads and manual changes |
 | `offers.py` | WhatsApp offer messages and links |
 | `neural_tts.py` | Demo-mode Indian neural voices via `edge-tts` |
+| `phonetic.py` | Devanagari / Tamil to Latin transliteration and phonetic keys for matching spoken customer names |
 | `reply_audio.py` | Reply audio for `/speak` and inline `/process` audio: Sarvam, then `edge-tts`, with an in-memory LRU cache |
 | `api_usage.py` | Daily cap on Sarvam / OpenAI requests |
 | `ledger_service.py` | Drafts, edge statuses, commit, undo, reminders, analytics |
@@ -180,7 +181,7 @@ Voice is "live" (STT and TTS) only when `MOCK_MODE=false` **and** `SARVAM_API_KE
 - PIN change, shop and owner name update, UPI ID update with a `upi://pay` QR code, customer anonymization and CSV export.
 - CSV text cells are guarded against spreadsheet formula injection.
 - Strict request validation (unknown fields are rejected) and parameterized SQL values.
-- Installable PWA with SVG and PNG icons. The service worker activates immediately, refreshes `/` network-first, sends `/api/*` directly to the network without HTTP caching, and caches versioned build assets. The ledger still needs a reachable server. Fonts load from Google Fonts with system fallbacks.
+- Installable PWA with SVG and PNG icons. The service worker activates immediately, refreshes `/` network-first, never intercepts or caches `/api/*`, and caches versioned build assets. The ledger still needs a reachable server. Fonts load from Google Fonts with system fallbacks.
 
 ### Demo data
 
@@ -202,7 +203,7 @@ Seeded on first start, when no shop exists: the fictional *Lakshmi Kirana & Gene
 
 **Voice**
 
-- With the language on Auto, the microphone listens in `hi-IN`. Choose English or Tamil to change recognition. `/api/voice/process` accepts a `language` field but the parser does not use it.
+- With the language on Auto, live Sarvam speech-to-text is sent `language_code: "unknown"` and detects the language itself; browser recognition (demo mode and pop-up replies) listens in `hi-IN`. Choose English or Tamil to fix recognition to one language. `/api/voice/process` accepts a `language` field but the parser does not use it.
 - Tamil input is understood, but there is no Tamil reply phrasing: with Tamil replies, most prompts are spoken in English. Business Q&A answers stay in Hinglish in every language.
 - `edge-tts` relies on an unofficial online service that may change or become unavailable. A slow response (over 6 seconds) falls back to the browser voice for that sentence; with the 3-second cooldown, an offline server makes most prompts wait those 6 seconds first. Spoken prompts typically start about 1–2 seconds later than a browser voice would, which also delays hands-free listening. If the browser blocks audio playback, its own voice is used.
 - For the browser fallback, which voices exist depends on the device. Gender is guessed from the voice's name; if no matching voice is installed, the pitch is adjusted instead. With no Indian voice installed, the browser's default is used.
@@ -319,7 +320,11 @@ A command is recognised only if every word belongs to that command's vocabulary,
 
 Low-confidence commands return `retry` and change nothing. Voice settings are not PIN-protected. On tabs other than Home, the floating mic returns to Home and starts listening.
 
-**Reply language.** Each voice response carries `reply_language`, `voice_gender` and `speech_text`. With Auto, Tamil script gives `ta-IN`, Devanagari or recognised Hinglish words give `hi-IN`, and anything else gives `en-IN`. The on-screen `prompt` stays in Hinglish.
+**Reply language.** Each voice response carries `reply_language`, `voice_gender` and `speech_text`. With Auto, Tamil script gives `ta-IN` and Devanagari gives `hi-IN`. Romanized speech gives `en-IN` when Sarvam detected English or it contains an English command word (add, credit, paid, payment, show, open, settings, analytics, what, how much, balance), as long as no Hindi grammar word (ko, ka, ki, ne, se, mein, hai, kitna, udhaar, jama, likho, dikhao, ...) was said; otherwise recognised Hinglish words give `hi-IN` and anything else `en-IN`. Hindi item words alone ("Add 2 kilo cheeni to Karthik") do not make a reply Hindi. The on-screen `prompt` stays in Hinglish.
+
+**Yes / no prompt.** Before the confirmation pop-up listens, the spoken prompt ends with a hint in the reply language: "Haan ya nahi boliye." (Hindi), "Say yes or no." (English) or "ஆம் அல்லது இல்லை சொல்லுங்கள்." (Tamil). An unclear answer shows the same hint on screen in the Display Language. In every language, yes, confirm, ok, haan, ji and aam (ஆம்) confirm; "nahi ji" is still a no.
+
+**Customer names in any script.** Speech-to-text may write a name as "कार्तिक", "Kartik" or "Karthik". `phonetic.py` transliterates Devanagari and Tamil to Latin and builds a spelling-independent key (kh→k, th→t, ph→f, bh→b, dh→d, gh→g, aa→a, ee→i, oo→u, doubled letters collapsed), so all three find "Karthik Raman", and a customer saved in Devanagari is found from Latin speech and back. Keys also match at a similarity of 0.80 or more, but only when both keys have the same consonants in the same order, so "Ramesh" never matches "Rakesh". Only spoken words that are not app vocabulary are compared this way. Names are stored as spoken; nothing extra is saved.
 
 **Hands-free forms.** Each question is spoken through `speakText()`, and listening starts only after it ends. Typing, tapping or closing the pop-up cancels any pending reply. An unclear answer repeats the question at most twice, then waits.
 
@@ -596,7 +601,7 @@ npm --prefix frontend run build   # otherwise the static-file tests are skipped
 pytest -q
 ```
 
-The suite has **450 tests** (counting parameterized cases) in `tests/test_bolpe.py`. Database tests use a fresh temporary SQLite file, guards block real `httpx` and `aiohttp` calls, and the neural voice is simulated. Tests lower the bcrypt cost for speed.
+The suite has **502 tests** (counting parameterized cases) in `tests/test_bolpe.py`. Database tests use a fresh temporary SQLite file, guards block real `httpx` and `aiohttp` calls, and the neural voice is simulated. Tests lower the bcrypt cost for speed.
 
 | Area | Tests | What is verified |
 | --- | :---: | --- |
@@ -640,6 +645,6 @@ The suite has **450 tests** (counting parameterized cases) in `tests/test_bolpe.
 
 Several live-mode tests also check that a fake API key, and where relevant the spoken or generated text, do not appear in captured logs.
 
-**Browser checks (not in the repository).** During development, 68 headless Chrome checks passed against a temporary database, with speech recognition, speech output, the microphone and its loudness simulated, and live mode faked by intercepting requests. They covered the main UI flows, Display Language layout at 390 and 360 px, hands-free forms, screen language by voice, the Sample commands link, silence auto-stop, the *Listening / Sending audio / Thinking* status, recording without Web Audio, a refused mic permission shown on screen, iPhone-style `audio/mp4` uploads named `.m4a`, inline reply audio played without a `/speak` request, the echo-cancellation / noise-suppression mic request at the default bitrate with its fallback, recordings of 1000 bytes or less never uploaded, and a Sarvam failure shown instead of "speak again". The harness is not committed, so they cannot be rerun from this repository.
+**Browser checks (not in the repository).** During development, 69 headless Chrome checks passed against a temporary database, with speech recognition, speech output, the microphone and its loudness simulated, and live mode faked by intercepting requests. They covered the main UI flows, Display Language layout at 390 and 360 px, hands-free forms, screen language by voice, the Sample commands link, silence auto-stop, the *Listening / Sending audio / Thinking* status, recording without Web Audio, a refused mic permission shown on screen, iPhone-style `audio/mp4` uploads named `.m4a`, inline reply audio played without a `/speak` request, the echo-cancellation / noise-suppression mic request at the default bitrate with its fallback, recordings of 1000 bytes or less never uploaded, a Sarvam failure shown instead of "speak again", and a Devanagari name finding a Latin customer with the unclear-answer hint in the Display Language. The harness is not committed, so they cannot be rerun from this repository.
 
 **Not covered by the suite:** React UI behaviour (including the hands-free timing), real microphones, installed voices and browsers, the Docker build and runtime, and real Sarvam or OpenAI responses. Tests for the accuracy check cover unsupplied digits only, not the gaps described under [Accuracy guards](#current-limitations).

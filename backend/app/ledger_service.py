@@ -93,8 +93,9 @@ def with_voice_fields(conn: sqlite3.Connection, shop_id: int, response: dict, de
 
 # ---------------------------------------------------------------- voice entry point
 
-def handle_utterance(conn: sqlite3.Connection, shop_id: int, text: str, confidence: float) -> dict:
-    detected = voice_commands.detect_language(text)
+def handle_utterance(conn: sqlite3.Connection, shop_id: int, text: str, confidence: float,
+                     stt_language: str | None = None) -> dict:
+    detected = voice_commands.detect_language(text, stt_language)
     customers, items = load_catalog(conn, shop_id)
     parsed, source = intent_router.interpret(text, customers, items, confidence)
     result = _interpret(conn, shop_id, text, parsed, detected, customers)

@@ -91,7 +91,12 @@ def process_audio(
     if seconds > limits.MAX_RECORDING_SECONDS + 0.5:
         raise HTTPException(status_code=413, detail=f"Recording {limits.MAX_RECORDING_SECONDS} second se lambi hai")
 
-    stt = voice_pipeline.transcribe(audio, file.filename or "voice.webm", file.content_type or "audio/webm", language)
+    with database.connect() as conn:
+        auto = ledger_service.voice_preferences(conn, shop_id)["preferred_language"] == "auto"
+    # Auto Voice Language: let Sarvam detect the language, so English speech is written in English.
+    stt_language = "unknown" if auto else language
+    stt = voice_pipeline.transcribe(audio, file.filename or "voice.webm", file.content_type or "audio/webm",
+                                    stt_language)
     if stt is None or not stt[0]:
         live = voice_pipeline.live_voice_enabled()
         result = ledger_service._empty_response("unknown", 0.0)
@@ -111,9 +116,9 @@ def process_audio(
             result = ledger_service.with_voice_fields(conn, shop_id, result, language)
         return _record(_with_audio(result, speak), started)
 
-    transcript, confidence = stt
+    transcript, confidence, heard_language = stt
     with database.connect() as conn:
-        result = ledger_service.handle_utterance(conn, shop_id, transcript, confidence)
+        result = ledger_service.handle_utterance(conn, shop_id, transcript, confidence, heard_language)
     result["transcript"] = transcript
     return _record(_with_audio(result, speak), started)
 

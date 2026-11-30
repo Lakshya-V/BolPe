@@ -23,7 +23,7 @@ from decimal import Decimal, InvalidOperation
 
 import httpx
 
-from app import api_usage, config, limits, voice_commands
+from app import api_usage, config, limits, phonetic, voice_commands
 from app import metrics as metrics_module
 from app.money import to_milli, to_paise
 
@@ -106,7 +106,7 @@ _NATIVE = {
     "கால்": "kaal", "ஒன்றரை": "onnarai", "இரண்டரை": "rendarai", "கொடுத்தார்": "koduthar",
     "கொடுத்தாங்க": "koduthar", "குடுத்தாரு": "koduthar", "வரவு": "jama", "கடன்": "udhaar",
     "எழுது": "likh", "எழுதுங்க": "likh", "பாக்கி": "baaki", "எவ்வளவு": "kitna", "ஆமா": "haan",
-    "ஆமாம்": "haan", "சரி": "seri", "மற்றும்": "aur", "அப்புறம்": "aur", "ரமேஷ்": "ramesh",
+    "ஆமாம்": "haan", "ஆம்": "aam", "சரி": "seri", "மற்றும்": "aur", "அப்புறம்": "aur", "ரமேஷ்": "ramesh",
     "கார்த்திக்": "karthik", "குப்தா": "gupta", "யாதவ்": "yadav", "லட்சுமி": "lakshmi",
     # Cash sales, app commands, and spoken yes / no
     "कैश": "cash", "नकद": "cash", "नक़द": "cash", "बिकी": "biki", "बिका": "bika", "बेचा": "becha",
@@ -174,7 +174,7 @@ _UNDO = {"undo", "galti", "galat", "pichla", "pichli", "hatao", "hata", "mitao"}
 _CANCEL = {"cancel", "rehne", "mat", "vendam", "chhodo", "chodo"}
 _CANCEL_ALONE = {"nahi", "nahin", "no", "illa"}
 _CONFIRM = {"haan", "ha", "han", "haa", "haanji", "confirm", "theek", "thik", "sahi", "yes", "ok",
-            "okay", "aamaa", "aama", "seri", "pakka", "done"}
+            "okay", "aamaa", "aama", "aam", "seri", "pakka", "done"}
 _CONFIRM_FILLER = {"ji", "hai", "karo", "kar", "do", "kardo", "bilkul", "save", "likh", "likho", "please"}
 _REMINDER = {"reminder", "remind", "yaad", "whatsapp", "message", "msg"}
 _BALANCE = {"baaki", "baki", "balance", "hisaab", "hisab", "bakaya", "kitna", "kitne", "kitni"}
@@ -497,20 +497,36 @@ def _split_segments(tokens: list[str]) -> list[tuple[list[str], bool]]:
 # ---------------------------------------------------------------- customers
 
 def _name_tokens(name: str) -> list[str]:
-    return [t for t in re.split(r"[^\w]+", unicodedata.normalize("NFC", name).lower()) if t]
+    # Split on anything that is not a letter, digit or combining mark. Python's \w excludes
+    # Devanagari / Tamil vowel signs and viramas, so "महेश" would otherwise break into "मह" + "श".
+    text = unicodedata.normalize("NFC", name).lower()
+    cleaned = "".join(ch if unicodedata.category(ch)[0] in "LMN" else " " for ch in text)
+    return cleaned.split()
 
 
 def _match_customers(tokens: list[str], house_hits: set[int], tag_hits: set[int], customers: list[dict]) -> list[int]:
+    """Customers named in the speech: every name word heard (strong), else the first name or a
+    longer later name word (weak).
+
+    A name word is "heard" when a token is spelled the same, or, for spoken words that are not
+    app vocabulary, when it sounds the same in any script (`phonetic.same_name`): "कार्तिक",
+    "Kartik" and "Karthik" all find "Karthik Raman", and a customer saved in Devanagari is
+    found from Latin speech too."""
     present = set(tokens)
+    spoken = [t for t in present if t not in _VOCAB and _name_like(t)]
+
+    def heard(part: str) -> bool:
+        return part in present or any(phonetic.same_name(part, t) for t in spoken)
+
     strong: list[int] = []
     weak: list[int] = []
     for customer in customers:
         parts = _name_tokens(customer["name"])
         if not parts:
             continue
-        if customer["id"] in house_hits or customer["id"] in tag_hits or all(p in present for p in parts):
+        if customer["id"] in house_hits or customer["id"] in tag_hits or all(heard(p) for p in parts):
             strong.append(customer["id"])
-        elif parts[0] in present or any(p in present for p in parts[1:] if len(p) >= 4):
+        elif heard(parts[0]) or any(heard(p) for p in parts[1:] if len(p) >= 4):
             weak.append(customer["id"])
     return strong or weak
 
@@ -1025,11 +1041,13 @@ def _client(timeout: float | None = None) -> httpx.Client:
     return _HTTP
 
 
-def _sarvam_stt(audio: bytes, filename: str, content_type: str, language: str) -> tuple[str, float]:
-    """("", 0.0) when Sarvam heard nothing; raises on an HTTP error (no credits, bad key, ...).
+def _sarvam_stt(audio: bytes, filename: str, content_type: str, language: str) -> tuple[str, float, str | None]:
+    """(transcript, confidence, detected language); ("", 0.0, None) when Sarvam heard nothing;
+    raises on an HTTP error (no credits, bad key, ...).
 
-    `language` is always a concrete code (hi-IN / en-IN / ta-IN, checked by the router), and the
-    MIME type is sent bare ("audio/webm", never "audio/webm;codecs=opus")."""
+    `language` is hi-IN / en-IN / ta-IN, or "unknown" (documented: Sarvam auto-detects and
+    returns the detected `language_code`) when the shop's Voice Language is Auto. The MIME type
+    is sent bare ("audio/webm", never "audio/webm;codecs=opus")."""
     response = _client().post(
         f"{_SARVAM_BASE}/speech-to-text",
         headers={"api-subscription-key": config.SARVAM_API_KEY},
@@ -1044,8 +1062,10 @@ def _sarvam_stt(audio: bytes, filename: str, content_type: str, language: str) -
         request_id = body.get("request_id")
         log.warning("speech-to-text returned an empty transcript (request_id %s, %d audio bytes)",
                     request_id if isinstance(request_id, str) and len(request_id) <= 80 else "-", len(audio))
-        return "", 0.0
-    return transcript.strip()[:500], 0.9  # Sarvam STT returns no per-utterance confidence
+        return "", 0.0, None
+    detected = body.get("language_code")
+    detected = detected if detected in voice_commands.LANGUAGES else None
+    return transcript.strip()[:500], 0.9, detected  # Sarvam STT returns no per-utterance confidence
 
 
 def _chat_object(system_prompt: str, user_content: str, max_tokens: int) -> dict | None:
@@ -1106,9 +1126,10 @@ def _sarvam_tts(text: str, language: str, speaker: str) -> str | None:
     return audios[0]
 
 
-def transcribe(audio: bytes, filename: str, content_type: str, language: str) -> tuple[str, float] | None:
-    """(transcript, confidence); ("", 0.0) when nothing was heard; None when live voice is off,
-    the daily cap is reached, or Sarvam failed or timed out."""
+def transcribe(audio: bytes, filename: str, content_type: str,
+               language: str) -> tuple[str, float, str | None] | None:
+    """(transcript, confidence, detected language or None); ("", 0.0, None) when nothing was
+    heard; None when live voice is off, the daily cap is reached, or Sarvam failed or timed out."""
     if not live_voice_enabled() or not api_usage.reserve():
         return None
     metrics_module.incr("upstream_stt_calls")

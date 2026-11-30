@@ -26,6 +26,7 @@ export default function VoiceFlow({
   flow, live, listenLang, notify, onResult, onCommitted, onReminderSent, onClose,
 }) {
   const { result, transcript } = flow;
+  const { t } = useUi();
   const [busy, setBusy] = useState(false);
   const [ear, setEar] = useState("off"); // off | speaking | listening | waiting
   const generation = useRef(0); // bumps whenever pending speech / listening must be ignored
@@ -66,7 +67,7 @@ export default function VoiceFlow({
       else if (decision === "cancel") actions.current.cancel();
       else {
         setEar("waiting");
-        notify(`“${heard.transcript}” — ‘Haan’ ya ‘Cancel’ boliye`, "warn");
+        notify(`“${heard.transcript}” — ${t("confirm.replyLabel")}`, "warn"); // in the Display Language
       }
     } catch (error) {
       if (!stale()) {

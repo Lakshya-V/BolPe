@@ -10,7 +10,7 @@ description: Voice pipeline conventions. Read before editing STT, TTS, LLM extra
 - Read `SARVAM_STT_MODEL`, `SARVAM_TTS_MODEL`, `LLM_PROVIDER`, and `LLM_MODEL` from env vars. Do not hardcode model IDs.
 - Enforce a 15-second maximum recording duration on both frontend and backend.
 - Timeouts per upstream call (`app/limits.py`): 7 s for speech-to-text and LLM calls, 4 s for live Sarvam text-to-speech, after which `/api/voice/speak` falls back at once to `edge-tts` (6 s), then the browser; `voice.js` waits 11.5 s for audio. Keep `FETCH_LIMIT_MS` above Sarvam + neural limits. Fall back gracefully to the parser, a template, `edge-tts`, browser `SpeechSynthesis` or text input. Chained calls add up (fast-path entries up to 7 s before an answer, routed commands 14 s, Q&A 21 s).
-- Upstream calls share one `httpx` client from `_client()` (keep-alive; pass `timeout=` per request). Speech runs on `_TTS_EXECUTOR`, everything else on `_EXECUTOR`, so abandoned slow calls can't queue replies. Log failures with status, reason phrase and the provider's error code only, never the error message (it can quote the text). The one exception is speech-to-text (`log_message=True`): its input is audio, so its error message (one line, at most 200 characters) is logged too, plus the `request_id` when the transcript is empty.
+- Upstream calls share one `httpx` client from `_client()` (keep-alive; pass `timeout=` per request). Speech runs on `_TTS_EXECUTOR`, everything else on `_EXECUTOR`, so abandoned slow calls can't queue replies. Log failures with status, reason phrase and the provider's error code only, never the error message (it can quote the text). Error payloads returned with HTTP 200 (`{"error": {...}}`) count as failures (`_raise_for_provider_error`). An empty transcript is logged with its `request_id` only.
 - Sarvam TTS body is `text`, `language_code`, `model`, `speaker` (checked 2026-11-29); `inputs` / `target_language_code` are the old shape and must not come back.
 - Live mic (`recordAudio` in `voice.js`): call `unlockAudio()` synchronously in the tap; Web Audio failures must never stop `MediaRecorder` (no silence detection then: `autoStop: false`, tap to send). Map mic errors to readable messages, reject empty recordings, name iOS `audio/mp4` uploads `.m4a`. Home shows Listening → Sending audio (XHR upload, `uploadForm`) → Thinking and keeps errors under the mic.
 - All app speech goes through `speakText()` in `frontend/src/voice.js` (`/api/voice/speak` first). No component calls `speechSynthesis` directly.
@@ -52,6 +52,10 @@ When live voice is off, or live Sarvam speech fails or times out, `/api/voice/sp
 
 `credit_sale`, `payment_received`, `mixed_entry`, `cash_sale`, `balance_query`, `summary_query`, `send_reminder`, `undo`, `confirm`, `cancel`, `navigate`, `set_voice`, `export_csv`, `pin_change_blocked`, `stock_add`, `stock_set`, `stock_untrack`, `low_stock_query`, `stock_unclear`, `broadcast_offer`, `change_ui_language`, `add_customer`, `unknown`
 
+## Customer name matching
+
+`_match_customers` compares name words exactly, then, for spoken words outside `_VOCAB`, with `phonetic.same_name` (transliterate Devanagari / Tamil, normalize kh/th/ph/bh/dh/gh/aa/ee/oo, equal keys, or ratio >= 0.80 with identical consonants). Never loosen it to plain fuzzy ratio: "Ramesh" / "Rakesh" are 0.83 similar. `_name_tokens` must keep combining marks (Python's `\w` drops Devanagari vowel signs). Names are stored as spoken.
+
 ## Edge statuses
 
 | Status | Trigger | Prompt |
@@ -78,9 +82,11 @@ Strict matching: every word must belong to the command's vocabulary.
 
 ## Reply voice
 
-`voice_gender` (`female` default, `male`) and `preferred_language` (`auto` default, `en-IN`, `hi-IN`, `ta-IN`). Auto: Tamil script -> `ta-IN`; Devanagari or Hinglish -> `hi-IN`; otherwise `en-IN`. Responses carry `reply_language`, `voice_gender` and `speech_text`. Demo mode uses browser `en-IN` / `hi-IN` voices; there is no Tamil reply phrasing yet.
+`voice_gender` (`female` default, `male`) and `preferred_language` (`auto` default, `en-IN`, `hi-IN`, `ta-IN`). Auto: Tamil script -> `ta-IN`; Devanagari -> `hi-IN`; romanized speech -> `en-IN` when Sarvam's detected `language_code` is `en-IN` or it has an English command word (`voice_commands._ENGLISH_COMMAND`), unless a Hindi grammar word (`_HINDI_GRAMMAR`) was heard; otherwise Hinglish words -> `hi-IN`, else `en-IN`. With Auto, `/process-audio` sends Sarvam `language_code: "unknown"`; an explicit Voice Language is sent as-is and always wins. Responses carry `reply_language`, `voice_gender` and `speech_text`. Demo mode uses browser `en-IN` / `hi-IN` voices; there is no Tamil reply phrasing yet.
 
 ## Hands-free confirmation
+
+A `ready` draft's `speech_text` ends with `voice_commands.YES_NO_HINT[reply_language]` ("Haan ya nahi boliye." / "Say yes or no." / Tamil); the on-screen `prompt` is unchanged. yes, confirm, ok, haan, ji and aam confirm in every language; "ji" is not a strong yes, so "nahi ji" cancels.
 
 Listen only after the prompt finishes. Classify with `/api/voice/confirm-reply` (writes nothing): save only on a clear yes with confidence >= 0.65; unknown words, numbers or mixed signals are `unclear`. Keep tap buttons visible, and ignore late replies after a tap.
 

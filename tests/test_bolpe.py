@@ -722,7 +722,8 @@ def test_live_stt_payload_and_success(client, live, caplog):
     assert request.headers["api-subscription-key"] == FAKE_KEY
     assert request.headers["content-type"].startswith("multipart/form-data")
     form = request.read()
-    for part in (b'name="model"', b"saaras:v3", b'name="language_code"', b"hi-IN", b'name="file"'):
+    # Voice Language "auto" (the default): Sarvam detects the language itself.
+    for part in (b'name="model"', b"saaras:v3", b'name="language_code"', b"unknown", b'name="file"'):
         assert part in form
     assert_no_leaks(caplog, FAKE_KEY, spoken)
 
@@ -1236,13 +1237,13 @@ def test_preferred_language_and_gender_override_detection(client):
     client.patch("/api/settings/voice", json={"preferred_language": "en-IN", "voice_gender": "male"})
     result = process(client, "Karthik ko 1 kilo atta likh do")
     assert (result["reply_language"], result["voice_gender"]) == ("en-IN", "male")
-    assert result["speech_text"] == "Karthik Raman: 1 kg Atta, 40 rupees on credit. Please confirm."
+    assert result["speech_text"] == "Karthik Raman: 1 kg Atta, 40 rupees on credit. Please confirm. Say yes or no."
     assert result["prompt"].endswith("Confirm karein?")  # on-screen text is unchanged
     client.patch("/api/settings/voice", json={"preferred_language": "hi-IN"})
     hindi = process(client, "Sold 1 litre milk cash")
     assert hindi["reply_language"] == "hi-IN"
     assert "60 rupaye" in hindi["speech_text"] and "₹" not in hindi["speech_text"]
-    assert hindi["speech_text"].endswith("Confirm karein?")
+    assert hindi["speech_text"].endswith("Confirm karein? Haan ya nahi boliye.")
 
 
 def test_resolve_keeps_reply_language(client):
@@ -1265,7 +1266,7 @@ def test_english_speech_covers_edge_statuses(client):
     for utterance, speech in expected.items():
         assert process(client, utterance)["speech_text"] == speech
     advance = process(client, "Ramesh Yadav ne 800 rupaye diye")["speech_text"]
-    assert "advance balance of 200 rupees" in advance and advance.endswith("Please confirm.")
+    assert "advance balance of 200 rupees" in advance and advance.endswith("Please confirm. Say yes or no.")
 
 
 @pytest.mark.parametrize("gender,speaker", [("female", "priya"), ("male", "shubh")])
@@ -2844,3 +2845,162 @@ def test_spoken_choice_by_position_and_cancel(client):
     assert choose(client, "cancel karo", ids) == {"decision": "cancel", "customer_id": None}
     assert choose(client, "pehla", [999_999]) == {"decision": "unclear", "customer_id": None}
     assert client.post("/api/voice/choose", json={"text": "x", "customer_ids": []}).status_code == 422
+
+
+# ---------------------------------------------------------------- cross-script names, yes / no, English replies
+
+from app import phonetic  # noqa: E402
+
+
+@pytest.mark.parametrize("spoken", ["कार्तिक", "Kartik", "Karthik", "karthick", "கார்த்திக்"])
+def test_name_spellings_share_one_phonetic_key(spoken):
+    assert phonetic.same_name(spoken, "Karthik")
+
+
+def test_transliteration_of_devanagari_and_tamil():
+    assert phonetic.transliterate("कार्तिक रमन") == "kaartik raman"
+    assert [phonetic.key(w) for w in "कार्तिक रमन".split()] == ["kartik", "raman"]
+    assert phonetic.key("கார்த்திக்") == "kartik"
+    assert phonetic.key("Bhavna") == "bavna" and phonetic.key("Phool") == "ful"
+
+
+@pytest.mark.parametrize("a,b", [("Ramesh", "Rakesh"), ("Mahesh", "Ramesh"), ("Kaur", "kar"), ("Raju", "Ravi")])
+def test_different_names_never_match(a, b):
+    assert not phonetic.same_name(a, b)
+
+
+def test_devanagari_speech_finds_a_latin_customer(client):
+    karthik = customer_by_name(client, "Karthik Raman")
+    result = process(client, "कार्तिक रमन को 100 रुपये उधार")
+    assert result["status"] == "ready"
+    assert result["customer"]["id"] == karthik["id"]
+    assert result["lines"][0]["amount_paise"] == 10_000
+
+
+@pytest.mark.parametrize("utterance", ["कार्तिक को 50 रुपये उधार", "Kartik ko 50 rupaye likh do",
+                                       "Karthik ko 50 rupaye likh do"])
+def test_first_name_in_any_spelling_finds_the_customer(client, utterance):
+    result = process(client, utterance)
+    assert result["status"] == "ready" and result["customer"]["name"] == "Karthik Raman"
+
+
+def test_similar_but_different_name_is_still_a_new_customer(client):
+    result = process(client, "Rakesh ko 50 rupaye likh do")
+    assert result["status"] == "new_customer" and result["new_customer_name"] == "Rakesh"
+
+
+def test_devanagari_new_customer_is_found_again_in_any_script(client):
+    first = process(client, "महेश कुमार को 50 रुपये उधार")
+    assert first["status"] == "new_customer" and first["new_customer_name"] == "महेश कुमार"
+    ready = client.post("/api/voice/resolve", json={
+        "idempotency_key": first["idempotency_key"], "create_customer": True}).json()
+    commit = client.post("/api/ledger/commit", json={"idempotency_key": ready["idempotency_key"]})
+    assert commit.status_code == 200, commit.text
+
+    for later in ("महेश कुमार का कितना बाकी है", "Mahesh Kumar ka kitna baaki hai", "Mahesh ka kitna baaki hai"):
+        answer = process(client, later)
+        assert answer["status"] == "answer", later
+        assert answer["customer"]["name"] == "महेश कुमार", later
+        assert answer["customer"]["balance_paise"] == 5_000, later
+
+
+@pytest.mark.parametrize("language,hint", [
+    ("en-IN", "Say yes or no."),
+    ("hi-IN", "Haan ya nahi boliye."),
+    ("ta-IN", "ஆம் அல்லது இல்லை சொல்லுங்கள்."),
+])
+def test_confirmation_prompt_follows_the_voice_language(client, language, hint):
+    client.patch("/api/settings/voice", json={"preferred_language": language})
+    result = process(client, "Karthik ko 1 kilo atta likh do")
+    assert result["status"] == "ready" and result["reply_language"] == language
+    assert result["speech_text"].endswith(hint)
+    assert result["prompt"].endswith("Confirm karein?")  # on-screen text is unchanged
+
+
+def test_confirmation_prompt_switches_when_the_voice_language_changes(client):
+    hints = []
+    for language in ("hi-IN", "en-IN", "ta-IN"):
+        client.patch("/api/settings/voice", json={"preferred_language": language})
+        hints.append(process(client, "Karthik ko 1 kilo atta likh do")["speech_text"].split("? ")[-1]
+                     if language == "hi-IN" else
+                     process(client, "Karthik ko 1 kilo atta likh do")["speech_text"].split("confirm. ")[-1])
+    assert hints == ["Haan ya nahi boliye.", "Say yes or no.", "ஆம் அல்லது இல்லை சொல்லுங்கள்."]
+
+
+def test_only_ready_drafts_get_the_yes_no_hint(client):
+    assert "Haan ya nahi" not in process(client, "Ramesh Gupta ka kitna baaki hai")["speech_text"]
+    assert "Haan ya nahi" not in process(client, "Mahesh ko dedh kilo atta likh do")["speech_text"]
+
+
+@pytest.mark.parametrize("said", ["yes", "confirm", "ok", "haan", "ji", "aam", "ஆம்", "haan ji"])
+def test_every_mode_accepts_these_yes_words(client, said):
+    for language in ("en-IN", "hi-IN", "ta-IN"):
+        client.patch("/api/settings/voice", json={"preferred_language": language})
+        assert voice_pipeline.confirm_reply(said) == "confirm", (said, language)
+        response = client.post("/api/voice/confirm-reply", json={"text": said})
+        assert response.status_code == 200 and response.json()["decision"] == "confirm", (said, language)
+
+
+@pytest.mark.parametrize("said", ["nahi ji", "ji nahi", "no"])
+def test_ji_never_turns_a_no_into_yes(said):
+    assert voice_pipeline.confirm_reply(said) == "cancel"
+
+
+@pytest.mark.parametrize("utterance", [
+    "Add 100 rupees credit to Ramesh Gupta",
+    "Add 2 kilo cheeni to Karthik",
+    "Show analytics",
+    "Open settings",
+    "What is the balance of Ramesh Gupta",
+    "How much does Karthik owe",
+    "Ramesh Gupta paid 500",
+])
+def test_auto_mode_replies_in_english_to_english_commands(client, utterance):
+    result = process(client, utterance)
+    assert result["reply_language"] == "en-IN", result.get("speech_text")
+
+
+@pytest.mark.parametrize("utterance", [
+    "Ramesh Gupta ka balance kitna hai",
+    "Karthik ko 100 rupaye credit likho",
+    "Analytics dikhao",
+    "Karthik se 200 payment jama",
+])
+def test_auto_mode_keeps_hinglish_replies_when_hindi_grammar_is_heard(client, utterance):
+    assert process(client, utterance)["reply_language"] == "hi-IN"
+
+
+def test_auto_mode_lets_sarvam_detect_and_uses_its_english(client, live):
+    live["handler"] = lambda request: (
+        httpx.Response(200, json={"transcript": "Karthik 2 kilo cheeni", "language_code": "en-IN"})
+        if request.url.path == "/speech-to-text" else httpx.Response(200, json={"audios": ["UklGRg=="]}))
+    result = client.post("/api/voice/process-audio", files={"file": ("v.wav", _wav(), "audio/wav")},
+                         data={"language": "hi-IN"}).json()
+    assert b"unknown" in live["requests"][0].read()
+    assert result["reply_language"] == "en-IN"
+    assert result["speech_text"].endswith("Say yes or no.")
+
+
+def test_explicit_voice_language_is_sent_to_sarvam_and_wins(client, live):
+    client.patch("/api/settings/voice", json={"preferred_language": "hi-IN"})
+    live["handler"] = lambda request: httpx.Response(
+        200, json={"transcript": "Karthik 2 kilo cheeni", "language_code": "en-IN"})
+    result = client.post("/api/voice/process-audio", files={"file": ("v.wav", _wav(), "audio/wav")},
+                         data={"language": "hi-IN"}).json()
+    form = live["requests"][0].read()
+    assert b"hi-IN" in form and b"unknown" not in form
+    assert result["reply_language"] == "hi-IN"
+
+
+def test_sarvam_english_never_overrides_hinglish_grammar(client, live):
+    live["handler"] = lambda request: httpx.Response(
+        200, json={"transcript": "Karthik ko 2 kilo cheeni likh do", "language_code": "en-IN"})
+    result = client.post("/api/voice/process-audio", files={"file": ("v.wav", _wav(), "audio/wav")},
+                         data={"language": "hi-IN"}).json()
+    assert result["reply_language"] == "hi-IN"
+
+
+def test_indic_customer_names_are_never_cut_at_vowel_signs():
+    assert voice_pipeline._name_tokens("महेश कुमार") == ["महेश", "कुमार"]
+    assert voice_pipeline._name_tokens("கார்த்திக் ராமன்") == ["கார்த்திக்", "ராமன்"]
+    assert voice_pipeline._name_tokens("Ramesh Gupta (B-12)") == ["ramesh", "gupta", "b", "12"]
