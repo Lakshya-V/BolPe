@@ -434,6 +434,24 @@ def test_pwa_files_return_200(client, path, content_type):
     response = client.get(path)
     assert response.status_code == 200
     assert response.headers["content-type"].startswith(content_type)
+    if path == "/sw.js":
+        assert response.headers["cache-control"] == "no-cache"
+        assert "bolpe-shell-v4" in response.text
+
+
+def test_service_worker_updates_immediately_and_never_caches_api_responses():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    worker = (root / "frontend" / "public" / "sw.js").read_text(encoding="utf-8")
+    main = (root / "frontend" / "src" / "main.jsx").read_text(encoding="utf-8")
+    assert "self.skipWaiting()" in worker
+    assert "self.clients.claim()" in worker
+    assert 'fetch(request, { cache: "no-store" })' in worker
+    assert 'url.pathname.startsWith("/api/")' in worker
+    assert 'const CACHE = "bolpe-shell-v4"' in worker
+    assert 'updateViaCache: "none"' in main
+    assert "service worker registration failed" in main
 
 
 def test_manifest_icons_are_real_pngs_of_declared_size(client):
@@ -593,6 +611,25 @@ def test_live_summary_uses_grounded_llm_answer_and_sends_only_metrics(client, li
     assert_no_leaks(caplog, FAKE_KEY, question)
 
 
+def test_live_aaj_ka_hisaab_reaches_sarvam_chat_and_returns_model_source(client, live):
+    def handler(request):
+        body = json.loads(request.content)
+        if is_router(body):
+            return route_reply(intent="business_qa")
+        facts = json.loads(body["messages"][1]["content"])
+        return chat_reply(json.dumps({"answer": f"{facts['period']} {facts['udhaar_likha']} udhaar likha gaya."}))
+
+    live["handler"] = handler
+    result = process(client, "Aaj ka hisaab kya hai?")
+
+    assert result["answer"].startswith("Aaj ₹0")
+    assert result["source"] == "sarvam-105b"
+    assert [str(request.url) for request in live["requests"]] == [
+        "https://api.sarvam.ai/v2/chat/completions",
+        "https://api.sarvam.ai/v2/chat/completions",
+    ]
+
+
 @pytest.mark.parametrize("bad_answer", [
     "Pichhle 7 din mein ₹3,000 ka udhaar likha gaya.",  # invented amount
     "Margin on Sales 12% rahi.",                       # invented percentage
@@ -617,7 +654,8 @@ def test_live_summary_falls_back_on_llm_failure(client, live, monkeypatch, caplo
 
     def handler(request):
         if failure == "http_500":
-            return httpx.Response(500, json={"error": {"message": f"bad key {FAKE_KEY}"}})
+            return httpx.Response(500, json={"error": {
+                "code": "service_unavailable", "message": f"bad key {FAKE_KEY}"}})
         if failure == "timeout":
             time.sleep(1.0)
             return chat_reply('{"answer": "late"}')
@@ -633,7 +671,31 @@ def test_live_summary_falls_back_on_llm_failure(client, live, monkeypatch, caplo
     result = process(client, "Aaj ka hisaab kya hai?")
     assert time.perf_counter() - started < 1.0  # hard deadline, not the slow upstream
     assert result["answer"].startswith("Aaj ₹0 ka udhaar likha gaya")
+    if failure == "http_500":
+        assert any("HTTP 500 Internal Server Error, code service_unavailable" in record.getMessage()
+                   and record.levelno == logging.WARNING for record in caplog.records)
+    if failure == "empty_content":
+        assert "empty assistant content" in caplog.text
     assert_no_leaks(caplog, FAKE_KEY, "Aaj ka hisaab")
+
+
+@pytest.mark.parametrize("call,args", [
+    (voice_pipeline._sarvam_stt, (b"audio", "v.wav", "audio/wav", "hi-IN")),
+    (voice_pipeline._chat_object, ("system", "private speech", 20)),
+    (voice_pipeline._sarvam_tts, ("private speech", "hi-IN", "priya")),
+])
+def test_provider_error_payloads_are_logged_at_warning_without_secrets(client, live, caplog, call, args):
+    caplog.set_level(logging.WARNING)
+    live["handler"] = lambda request: httpx.Response(200, json={
+        "error": {"code": "provider_error_42", "message": f"{FAKE_KEY} private speech"},
+    })
+
+    assert voice_pipeline._with_deadline(call, *args) is None
+    record = next(record for record in caplog.records if "provider_error_42" in record.getMessage())
+    assert record.levelno == logging.WARNING
+    assert "HTTP 200 OK" in record.getMessage()
+    assert FAKE_KEY not in caplog.text
+    assert "private speech" not in caplog.text
 
 
 def _wav(seconds=1.0, rate=8000):
@@ -688,9 +750,9 @@ def test_live_stt_out_of_credits_says_so_instead_of_asking_to_speak_again(client
     assert result["status"] == "retry" and result["stt_error"] is True
     assert "Awaaz" not in result["prompt"]
     line = next(r.getMessage() for r in caplog.records if "_sarvam_stt" in r.getMessage())
-    assert line == ("upstream call failed (_sarvam_stt): HTTP 402 Payment Required, "
-                    "code insufficient_quota_error, message: Insufficient credits. Please top up.")
-    assert_no_leaks(caplog, FAKE_KEY)
+    assert line == "upstream call failed (_sarvam_stt): HTTP 402 Payment Required, code insufficient_quota_error"
+    assert "Insufficient credits" not in caplog.text
+    assert_no_leaks(caplog, FAKE_KEY, "Insufficient credits")
 
 
 def test_live_stt_error_messages_stay_out_of_chat_and_tts_logs(client, live, neural, caplog):
@@ -2429,7 +2491,12 @@ def test_openai_llm_calls_share_the_cap(client, live, monkeypatch):
     monkeypatch.setattr(config, "LLM_PROVIDER", "openai")
     monkeypatch.setattr(config, "OPENAI_API_KEY", "sk-openai-fake")
     set_limit(monkeypatch, 2)  # one command: routing plus phrasing
-    live["handler"] = sarvam_ok
+
+    def handler(request):
+        assert request.headers["Authorization"] == "Bearer sk-openai-fake"
+        return sarvam_ok(request)
+
+    live["handler"] = handler
     assert process(client, "Aaj ka hisaab kya hai?")["answer"] == "Live jawab."
     assert process(client, "Aaj ka hisaab kya hai?")["answer"].startswith("Aaj ₹0")
     assert [r.url.host for r in live["requests"]] == ["api.openai.com"] * 2
@@ -2777,4 +2844,3 @@ def test_spoken_choice_by_position_and_cancel(client):
     assert choose(client, "cancel karo", ids) == {"decision": "cancel", "customer_id": None}
     assert choose(client, "pehla", [999_999]) == {"decision": "unclear", "customer_id": None}
     assert client.post("/api/voice/choose", json={"text": "x", "customer_ids": []}).status_code == 422
-

@@ -981,29 +981,21 @@ def _error_code(response: httpx.Response) -> str:
     return code if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,60}", code) else "-"
 
 
-def _error_message(response: httpx.Response) -> str:
-    """The provider's error message, flattened to one line and capped at 200 characters.
-
-    Only logged for speech-to-text: its input is audio, so the message cannot quote text the
-    shopkeeper said. Never call this for chat or TTS errors."""
+def _raise_for_provider_error(response: httpx.Response) -> None:
+    response.raise_for_status()
     try:
         body = response.json()
     except ValueError:
-        return "-"
-    error = body.get("error") if isinstance(body, dict) else None
-    message = (error.get("message") if isinstance(error, dict) else None) or (
-        body.get("detail") or body.get("message") if isinstance(body, dict) else None)
-    if not isinstance(message, str):
-        return "-"
-    return re.sub(r"\s+", " ", message).strip()[:200] or "-"
+        return
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        raise httpx.HTTPStatusError(
+            "upstream returned an error payload", request=response.request, response=response)
 
 
-def _with_deadline(fn, *args, timeout: float | None = None, executor: ThreadPoolExecutor | None = None,
-                   log_message: bool = False):
+def _with_deadline(fn, *args, timeout: float | None = None, executor: ThreadPoolExecutor | None = None):
     """Run an upstream call with a hard wall-clock cap; None on timeout or error.
 
-    Failures are logged with the HTTP status, reason and error code: no keys, no text. With
-    `log_message` (speech-to-text only) the provider's error message is added too."""
+    Failures are logged with the HTTP status, reason and error code only: no keys or user text."""
     limit = timeout or limits.UPSTREAM_TIMEOUT_SECONDS
     future = (executor or _EXECUTOR).submit(fn, *args)
     name = getattr(fn, "__name__", "call")
@@ -1015,13 +1007,8 @@ def _with_deadline(fn, *args, timeout: float | None = None, executor: ThreadPool
     except httpx.HTTPStatusError as error:
         metrics_module.incr("upstream_errors")
         response = error.response
-        if log_message:
-            log.warning("upstream call failed (%s): HTTP %s %s, code %s, message: %s", name,
-                        response.status_code, response.reason_phrase, _error_code(response),
-                        _error_message(response))
-        else:
-            log.warning("upstream call failed (%s): HTTP %s %s, code %s", name, response.status_code,
-                        response.reason_phrase, _error_code(response))
+        log.warning("upstream call failed (%s): HTTP %s %s, code %s", name, response.status_code,
+                    response.reason_phrase, _error_code(response))
     except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
         metrics_module.incr("upstream_errors")
         log.warning("upstream call failed (%s): %s", name, type(error).__name__)
@@ -1050,7 +1037,7 @@ def _sarvam_stt(audio: bytes, filename: str, content_type: str, language: str) -
         files={"file": (filename, audio, content_type.split(";")[0].strip())},
         timeout=limits.UPSTREAM_TIMEOUT_SECONDS,
     )
-    response.raise_for_status()
+    _raise_for_provider_error(response)
     body = response.json()
     transcript = body.get("transcript")
     if not isinstance(transcript, str) or not transcript.strip():
@@ -1078,18 +1065,27 @@ def _chat_object(system_prompt: str, user_content: str, max_tokens: int) -> dict
         # a phrasing task needs none, and leaving it on can return empty content.
         payload["reasoning_effort"] = None
     response = _client().post(url, headers=headers, json=payload, timeout=limits.UPSTREAM_TIMEOUT_SECONDS)
-    response.raise_for_status()
-    content = response.json()["choices"][0]["message"].get("content") or ""
+    _raise_for_provider_error(response)
+    content = response.json()["choices"][0]["message"].get("content")
+    if not isinstance(content, str) or not content.strip():
+        log.warning("chat completion returned empty assistant content")
+        return None
     content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
     content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content)
     value = json.loads(content) if content else None
-    return value if isinstance(value, dict) else None
+    if not isinstance(value, dict):
+        log.warning("chat completion returned a non-object JSON value")
+        return None
+    return value
 
 
 def _chat_json(system_prompt: str, user_content: str, key: str, max_tokens: int) -> str | None:
     """Like `_chat_object`, returning only the string at `key`."""
     value = (_chat_object(system_prompt, user_content, max_tokens) or {}).get(key)
-    return value.strip() if isinstance(value, str) and value.strip() else None
+    if not isinstance(value, str) or not value.strip():
+        log.warning("chat completion omitted its expected response field")
+        return None
+    return value.strip()
 
 
 def _sarvam_tts(text: str, language: str, speaker: str) -> str | None:
@@ -1102,9 +1098,12 @@ def _sarvam_tts(text: str, language: str, speaker: str) -> str | None:
               "speaker": speaker},
         timeout=limits.TTS_TIMEOUT_SECONDS,
     )
-    response.raise_for_status()
+    _raise_for_provider_error(response)
     audios = response.json().get("audios")
-    return audios[0] if isinstance(audios, list) and audios and isinstance(audios[0], str) else None
+    if not isinstance(audios, list) or not audios or not isinstance(audios[0], str):
+        log.warning("text-to-speech returned no audio content")
+        return None
+    return audios[0]
 
 
 def transcribe(audio: bytes, filename: str, content_type: str, language: str) -> tuple[str, float] | None:
@@ -1113,8 +1112,7 @@ def transcribe(audio: bytes, filename: str, content_type: str, language: str) ->
     if not live_voice_enabled() or not api_usage.reserve():
         return None
     metrics_module.incr("upstream_stt_calls")
-    return _with_deadline(_sarvam_stt, audio, filename or "voice.webm", content_type or "audio/webm", language,
-                          log_message=True)
+    return _with_deadline(_sarvam_stt, audio, filename or "voice.webm", content_type or "audio/webm", language)
 
 
 def llm_route(text: str) -> dict | None:

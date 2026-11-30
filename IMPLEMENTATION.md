@@ -180,7 +180,7 @@ Voice is "live" (STT and TTS) only when `MOCK_MODE=false` **and** `SARVAM_API_KE
 - PIN change, shop and owner name update, UPI ID update with a `upi://pay` QR code, customer anonymization and CSV export.
 - CSV text cells are guarded against spreadsheet formula injection.
 - Strict request validation (unknown fields are rejected) and parameterized SQL values.
-- Installable PWA with SVG and PNG icons. The service worker caches the app shell and never `/api/*`, so the ledger needs a reachable server. Fonts load from Google Fonts with system fallbacks.
+- Installable PWA with SVG and PNG icons. The service worker activates immediately, refreshes `/` network-first, sends `/api/*` directly to the network without HTTP caching, and caches versioned build assets. The ledger still needs a reachable server. Fonts load from Google Fonts with system fallbacks.
 
 ### Demo data
 

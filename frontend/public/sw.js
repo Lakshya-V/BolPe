@@ -1,35 +1,44 @@
 // BolPe service worker: offline app shell only. Ledger data (/api/*) is never cached.
-const CACHE = "bolpe-shell-v3";
+const CACHE = "bolpe-shell-v4";
 const SHELL = [
   "/", "/manifest.json", "/icon.svg", "/icon-maskable.svg", "/icons/icon-192.png", "/icons/icon-512.png",
 ];
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)));
-  self.skipWaiting();
+  event.waitUntil(Promise.all([
+    caches.open(CACHE).then((cache) => cache.addAll(SHELL)),
+    self.skipWaiting(),
+  ]));
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(
+  event.waitUntil(Promise.all([
     caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))),
-  );
-  self.clients.claim();
+    self.clients.claim(),
+  ]));
 });
 
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   const url = new URL(request.url);
-  if (request.method !== "GET" || url.origin !== self.location.origin || url.pathname.startsWith("/api/")) return;
+  if (url.origin !== self.location.origin) return;
 
-  if (request.mode === "navigate") {
+  if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
+    event.respondWith(fetch(request, { cache: "no-store" }));
+    return;
+  }
+
+  if (request.method !== "GET") return;
+
+  if (request.mode === "navigate" || url.pathname === "/") {
     // Network first so new builds show up; cached shell when offline.
     event.respondWith(
-      fetch(request)
+      fetch(request, { cache: "no-store" })
         .then((response) => {
           // Only a good HTML page may replace the offline shell.
           if (response.ok && (response.headers.get("content-type") || "").includes("text/html")) {
             const copy = response.clone();
-            caches.open(CACHE).then((cache) => cache.put("/", copy));
+            event.waitUntil(caches.open(CACHE).then((cache) => cache.put("/", copy)));
           }
           return response;
         })
