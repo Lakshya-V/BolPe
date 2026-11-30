@@ -192,6 +192,12 @@ const STRINGS = {
   "offers.skipped": [" · {n} bina phone", " · {n} without a phone", " · {n} बिना फ़ोन", " · ஃபோன் இல்லாதவர் {n}"],
   "offers.sendEach": [" · har ek ko alag Send karein", " · send to each one separately", " · हर एक को अलग भेजें", " · ஒவ்வொருவருக்கும் தனியாக அனுப்புங்கள்"],
   "offers.opened": [" · WhatsApp khola", " · WhatsApp opened", " · WhatsApp खोला", " · WhatsApp திறக்கப்பட்டது"],
+  "offers.selectAll": ["Sabko chunein", "Select all", "सभी चुनें", "அனைத்தையும் தேர்வு செய்"],
+  "offers.selected": ["{n}/{total} chune", "{n} of {total} selected", "{total} में से {n} चुने", "{total}-இல் {n} தேர்வு"],
+  "offers.pick": ["{name} ko chunein", "Select {name}", "{name} को चुनें", "{name} தேர்வு"],
+  "offers.sendNext": ["Agla bhejein: {name} ({i}/{n})", "Send next: {name} ({i}/{n})", "अगला भेजें: {name} ({i}/{n})", "அடுத்து அனுப்பு: {name} ({i}/{n})"],
+  "offers.allSent": ["Chune hue sabko bhej diya", "Sent to everyone selected", "चुने हुए सभी को भेज दिया", "தேர்ந்தெடுத்த அனைவருக்கும் அனுப்பப்பட்டது"],
+  "offers.selectSome": ["Pehle customers chunein", "Select customers first", "पहले ग्राहक चुनें", "முதலில் வாடிக்கையாளர்களைத் தேர்வு செய்யுங்கள்"],
   "offers.send": ["Send on WhatsApp", "Send on WhatsApp", "WhatsApp पर भेजें", "WhatsApp-இல் அனுப்பு"],
 
   // ---- item rates and stock

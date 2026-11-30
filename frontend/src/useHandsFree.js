@@ -73,19 +73,6 @@ export function useHandsFree({ speech, notify }) {
   return { ear, ask, listenAgain, stop };
 }
 
-/**
- * Classify a heard reply: the top guess first, then the browser's other guesses, and take the
- * first clear "confirm" / "cancel". Returns { decision, transcript }.
- */
-export async function classifyHeard(heard) {
-  const guesses = [...new Set([heard.transcript, ...(heard.alternatives ?? [])].filter(Boolean))];
-  for (const guess of guesses) {
-    const decision = await classifyReply(guess);
-    if (decision !== "unclear") return { decision, transcript: guess };
-  }
-  return { decision: "unclear", transcript: heard.transcript };
-}
-
 /** "confirm" | "cancel" | "unclear", classified by the server, which writes nothing. */
 export async function classifyReply(text) {
   // "Yes." / "OK!" -> "yes" / "ok"; the server also normalizes, so this only tidies the request.

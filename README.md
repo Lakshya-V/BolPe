@@ -187,7 +187,7 @@ Run the tests (**538 tests**; they use a temporary database and block external n
 pytest -q
 ```
 
-During development, **79 headless browser checks** also passed, with speech, the microphone and audio simulated and live mode faked. That harness is not part of this repository, so `pytest` does not run them.
+During development, **81 headless browser checks** also passed, with speech, the microphone and audio simulated and live mode faked. That harness is not part of this repository, so `pytest` does not run them.
 
 For live UI reload, keep the backend running and start Vite in a second terminal (it proxies `/api` to port 8000):
 

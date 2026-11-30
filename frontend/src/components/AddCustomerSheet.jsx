@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, errorText } from "../api.js";
 import { validMobile } from "../format.js";
 import { useUi } from "../i18n/UiLanguage.jsx";
-import { MIN_REPLY_CONFIDENCE, classifyHeard, useHandsFree } from "../useHandsFree.js";
+import { MIN_REPLY_CONFIDENCE, classifyReply, useHandsFree } from "../useHandsFree.js";
 import { recognitionSupported, speakText } from "../voice.js";
 import { saidCancel, saidNo, saidSkip, spokenName, spokenPhone, spokenPrompts } from "../voiceForm.js";
 import Icon from "./Icon.jsx";
@@ -98,7 +98,7 @@ export default function AddCustomerSheet({ initialName, voice, listenLang, notif
         return repeat();
       }
       if (heard.confidence < MIN_REPLY_CONFIDENCE) return repeat();
-      const { decision } = await classifyHeard(heard);
+      const decision = await classifyReply(said);
       if (stale()) return undefined;
       if (decision === "confirm") return save();
       if (decision === "cancel") return close();

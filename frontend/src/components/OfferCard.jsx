@@ -22,6 +22,7 @@ export default function OfferCard({ language, notify, request, onRequestHandled,
   const [busy, setBusy] = useState(false);
   const [shopItems, setShopItems] = useState([]);
   const [opened, setOpened] = useState(() => new Set());
+  const [selected, setSelected] = useState(() => new Set()); // customer ids chosen to receive the offer
   const card = useRef(null);
   const handled = useRef(null);
   const latest = useRef(0);
@@ -30,6 +31,7 @@ export default function OfferCard({ language, notify, request, onRequestHandled,
     latest.current += 1; // a slower, older response must not overwrite newer choices
     setResult(null);
     setOpened(new Set());
+    setSelected(new Set());
   };
 
   useEffect(() => {
@@ -51,7 +53,10 @@ export default function OfferCard({ language, notify, request, onRequestHandled,
     setBusy(true);
     try {
       const built = await api("/api/customers/offer-links", { method: "POST", body });
-      if (mine === latest.current) setResult(built);
+      if (mine === latest.current) {
+        setResult(built);
+        setSelected(new Set(built.recipients.map((r) => r.customer_id))); // everyone, until unticked
+      }
     } catch (error) {
       notify(errorText(error), "error");
     } finally {
@@ -86,6 +91,29 @@ export default function OfferCard({ language, notify, request, onRequestHandled,
   };
   const update = (field) => (event) => setField(field, event.target.value);
   const ready = Boolean(template || fields.item.trim() || fields.discount.trim());
+
+  const recipients = result?.recipients ?? [];
+  const chosen = recipients.filter((r) => selected.has(r.customer_id));
+  const allChosen = recipients.length > 0 && chosen.length === recipients.length;
+  const pending = chosen.filter((r) => !opened.has(r.customer_id));
+  const next = pending[0];
+  const markOpened = (id) => setOpened((set) => new Set(set).add(id));
+  const toggleAll = () => setSelected(allChosen ? new Set() : new Set(recipients.map((r) => r.customer_id)));
+  const toggleOne = (id) => setSelected((set) => {
+    const copy = new Set(set);
+    if (copy.has(id)) copy.delete(id);
+    else copy.add(id);
+    return copy;
+  });
+  /** Opens one chosen chat per tap: browsers allow only one new window per tap. */
+  const sendNext = () => {
+    if (!next) return;
+    window.open(next.wa_link, "_blank", "noopener,noreferrer");
+    markOpened(next.customer_id);
+  };
+  let sendLabel = t("offers.selectSome");
+  if (chosen.length && !next) sendLabel = t("offers.allSent");
+  else if (next) sendLabel = t("offers.sendNext", { name: next.name, i: chosen.length - pending.length + 1, n: chosen.length });
 
   return (
     <section ref={card} className="card offer-card">
@@ -139,20 +167,37 @@ export default function OfferCard({ language, notify, request, onRequestHandled,
                 {result.skipped_no_phone ? t("offers.skipped", { n: result.skipped_no_phone }) : ""}
                 {t("offers.sendEach")}
               </p>
+              <div className="offer-select">
+                <label>
+                  <input type="checkbox" checked={allChosen} onChange={toggleAll}
+                    ref={(box) => { if (box) box.indeterminate = chosen.length > 0 && !allChosen; }} />
+                  <span>{t("offers.selectAll")}</span>
+                </label>
+                <span className="muted small" aria-live="polite">
+                  {t("offers.selected", { n: chosen.length, total: recipients.length })}
+                </span>
+              </div>
               <ul className="offer-list">
-                {result.recipients.map((r) => (
-                  <li key={r.customer_id}>
-                    <span>
-                      <strong>{r.name}</strong>
-                      <small>+{r.phone}{opened.has(r.customer_id) ? t("offers.opened") : ""}</small>
-                    </span>
+                {recipients.map((r) => (
+                  <li key={r.customer_id} className={selected.has(r.customer_id) ? "" : "off"}>
+                    <label className="offer-pick">
+                      <input type="checkbox" checked={selected.has(r.customer_id)} onChange={() => toggleOne(r.customer_id)}
+                        aria-label={t("offers.pick", { name: r.name })} />
+                      <span>
+                        <strong>{r.name}</strong>
+                        <small>+{r.phone}{opened.has(r.customer_id) ? t("offers.opened") : ""}</small>
+                      </span>
+                    </label>
                     <a className="btn small whatsapp" href={r.wa_link} target="_blank" rel="noopener noreferrer"
-                      onClick={() => setOpened((set) => new Set(set).add(r.customer_id))}>
+                      onClick={() => markOpened(r.customer_id)}>
                       <Icon name="whatsapp" size={15} /> {t("offers.send")}
                     </a>
                   </li>
                 ))}
               </ul>
+              <button type="button" className="btn primary offer-send-next" onClick={sendNext} disabled={!next}>
+                <Icon name="whatsapp" size={16} /> {sendLabel}
+              </button>
             </>
           )}
         </>

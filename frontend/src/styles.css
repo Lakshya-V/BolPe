@@ -436,6 +436,14 @@ input:focus, select:focus { border-color: var(--green); outline: none; box-shado
 .offer-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; border-top: 1px solid var(--border); }
 .offer-list li > span { display: flex; flex-direction: column; min-width: 0; }
 .offer-list small { color: var(--muted); font-size: 0.72rem; }
+.offer-select { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; }
+.offer-select label, .offer-pick { display: flex; align-items: center; gap: 10px; min-width: 0; cursor: pointer; }
+.offer-select label { font-weight: 600; font-size: 0.86rem; }
+.offer-select input, .offer-pick input { flex: none; width: 20px; height: 20px; margin: 0; accent-color: var(--green); }
+.offer-pick > span { display: flex; flex-direction: column; min-width: 0; }
+.offer-pick strong { overflow-wrap: anywhere; }
+.offer-list li.off .offer-pick > span { opacity: 0.55; }
+.offer-send-next { width: 100%; margin-top: 10px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .demo-notice { margin: 10px 0 0; font-size: 0.74rem; color: var(--muted); text-align: center; border: 1px dashed var(--border); border-radius: 8px; padding: 4px 8px; }
 .demo-notice.real { color: var(--crimson); border-color: var(--crimson); background: var(--crimson-soft); font-weight: 600; }
 .profile-form { margin-bottom: 12px; }

@@ -99,21 +99,15 @@ export function listenOnce({ lang = "hi-IN", maxMs = MAX_SECONDS * 1000 } = {}) 
   const recognition = new Recognition();
   recognition.lang = lang;
   recognition.interimResults = false;
-  recognition.maxAlternatives = 3; // a short English "yes" heard in hi-IN is often only the 2nd guess
+  recognition.maxAlternatives = 1;
   recognition.continuous = false;
   let heard = null;
   let timer;
   const promise = new Promise((resolve, reject) => {
     recognition.onresult = (event) => {
-      const result = event.results[0];
-      const guesses = Array.from({ length: result.length }, (_, i) => result[i]);
-      const alternative = guesses[0];
+      const alternative = event.results[0][0];
       // Some browsers report 0 when they do not compute confidence.
-      heard = {
-        transcript: alternative.transcript,
-        confidence: alternative.confidence || 0.9,
-        alternatives: guesses.map((g) => g.transcript).filter(Boolean),
-      };
+      heard = { transcript: alternative.transcript, confidence: alternative.confidence || 0.9 };
     };
     recognition.onerror = (event) => {
       if (["no-speech", "aborted"].includes(event.error)) resolve(null);
@@ -396,11 +390,14 @@ function fetchSpeech(body) {
     .finally(() => clearTimeout(timer));
 }
 
+// Browser speech errors that mean "a newer sentence took over", not "speech failed".
+const SPEECH_STOPPED = new Set(["interrupted", "canceled"]);
+
 /**
  * The one way this app speaks: every pop-up, prompt and answer comes through here.
  * The server returns neural audio (Sarvam bulbul when live, edge-tts in demo mode);
  * only if it can't, a browser Indian voice is used.
- * Returns { done, cancel }. `done` resolves true only if speech finished uninterrupted.
+ * Returns { done, cancel }. `done` resolves true unless newer speech or a cancel interrupted it.
  */
 export function speakText(text, { lang = "hi-IN", gender = "female" } = {}) {
   const mine = ++sequence;
@@ -462,7 +459,9 @@ export function speakText(text, { lang = "hi-IN", gender = "female" } = {}) {
     // No voice of that gender installed: nudge the pitch so the toggle is still audible.
     utterance.pitch = genderMatched ? 1 : gender === "male" ? 0.75 : 1.15;
     utterance.onend = () => settle(!stale());
-    utterance.onerror = () => settle(false);
+    // Interrupted / canceled means a newer sentence took over. Any other failure (no voice,
+    // not allowed, synthesis failed) still finishes the turn, so the hands-free mic opens.
+    utterance.onerror = (event) => settle(!stale() && !SPEECH_STOPPED.has(event.error));
     synth.speak(utterance);
     setSpeaking(true);
     // Some browsers never fire onend; don't leave the hands-free flow waiting.
@@ -473,7 +472,7 @@ export function speakText(text, { lang = "hi-IN", gender = "female" } = {}) {
     };
     setTimeout(watchdog, 2000 + text.length * 90);
     return undefined;
-  })().catch(() => settle(false));
+  })().catch(() => settle(!stale())); // nothing is being said, so listening is safe
 
   return { done, cancel };
 }

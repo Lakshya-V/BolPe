@@ -75,7 +75,7 @@ def _apply(route: dict, parsed: ParseResult, text: str, customers: list[dict],
     if complete_reading(parsed):  # `interpret` never asks then; kept as a guard for direct callers
         return parsed
 
-    def command_result(command: dict) -> ParseResult:
+    def command_result(command: tuple[str, dict]) -> ParseResult:
         return ParseResult(command[0], parsed.confidence, command=command[1])
 
     if intent == "navigate":
